@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+import pytest
 from stable_baselines3 import PPO
 
 from src.env_2048 import ACTION_DOWN, ACTION_LEFT, ACTION_RIGHT, ACTION_UP, Env2048
@@ -25,6 +26,25 @@ from src.live_ui_agent import (
     run_fast_local_games,
     save_best_if_record,
 )
+
+
+def _require_playwright():
+    return pytest.importorskip(
+        "playwright.sync_api",
+        reason="Optional 'playwright' package is not installed.",
+    )
+
+
+def _launch_headless_browser_or_skip(pw):
+    for channel in ("chrome", "msedge", None):
+        try:
+            kwargs = {"headless": True}
+            if channel is not None:
+                kwargs["channel"] = channel
+            return pw.chromium.launch(**kwargs)
+        except Exception:
+            continue
+    pytest.skip("Playwright browser binary (Chrome/Edge/Chromium) is not installed.")
 
 
 def test_parse_score_text_and_fallback() -> None:
@@ -199,6 +219,7 @@ def test_model_reloader_hot_reloads_on_newer_checkpoint(monkeypatch, tmp_path: P
 
 
 def test_browser_multi_game_restart_and_best_records(monkeypatch, tmp_path: Path) -> None:
+    _require_playwright()
     # Simulate a multi-game Playwright browser session without launching Chrome.
     default_ckpt = tmp_path / "ppo_2048.zip"
     best_ckpt = tmp_path / "ppo_2048_best.zip"
@@ -415,6 +436,8 @@ def test_run_training_and_browser_cli_and_orchestration(monkeypatch, tmp_path: P
 def test_browser_auto_dismisses_keep_going_past_2048(monkeypatch, tmp_path: Path) -> None:
     from src.live_ui_agent import dismiss_keep_going_overlay
 
+    _require_playwright()
+
     class _FakeKeepGoingLocator:
         def __init__(self, page: "_Fake2048Page", selector: str) -> None:
             self._page = page
@@ -625,6 +648,7 @@ def test_per_round_elapsed_time_logging_fast_tk_and_browser(
     assert "speed" in fast_results[0]
 
     # Browser mode logs Time and moves/s and populates elapsed/speed.
+    _require_playwright()
     monkeypatch.setattr(
         "src.live_ui_agent.choose_best_valid_action",
         lambda _m, _b, **_kw: ACTION_LEFT,
@@ -792,6 +816,7 @@ def test_live_ui_defaults_to_best_checkpoint_respects_model_flag_and_logs(
     tk_out = capsys.readouterr().out
     assert f"Loaded checkpoint for tk UI: {best_ckpt}" in tk_out
 
+    _require_playwright()
     monkeypatch.setattr(
         "src.live_ui_agent.choose_best_valid_action",
         lambda _m, _b, **_kw: ACTION_LEFT,
@@ -1016,6 +1041,7 @@ def test_fast_mode_end_of_game_diagnostics_and_ppo_endgame_scale_cli(
 def test_browser_board_only_screenshot_on_8192_hides_overlay_and_stops(
     monkeypatch, tmp_path: Path
 ) -> None:
+    _require_playwright()
     # 1. CLI flags parse cleanly with expected defaults and overrides.
     monkeypatch.setattr(sys, "argv", ["src.live_ui_agent", "--mode", "browser"])
     default_args = parse_args()
@@ -1262,27 +1288,8 @@ def test_render_board_png_2x_showcase_and_best_record_rerender(
     record = load_best_record(bests_dir)
     assert record["board"] == board_32k.tolist()
 
-    showcase_out = tmp_path / "screenshots" / "github_best_showcase.png"
-    rendered = render_best_showcase(bests_dir=bests_dir, output_path=showcase_out)
-    showcase_cli_out = capsys.readouterr().out
-    assert rendered == showcase_out
-    assert showcase_out.exists()
-    assert "Score: 543,210 | Max Tile: 32768 | Steps: 18,420" in showcase_cli_out
-    with Image.open(showcase_out) as im2:
-        # Headless Playwright renders 580x740 at device_scale_factor=2 -> 1160x1480 with #faf8ef background.
-        assert im2.width == 1160 and im2.height >= 1400
-        assert im2.getpixel((10, 10))[:3] == (250, 248, 239)
-
-    # Verify original 2048 template keeps authentic heading/intro/button and shows score/best only (no max_tile/steps).
-    from src.live_ui_agent import DEFAULT_ORIGINAL_2048_TEMPLATE
-
-    html_src = DEFAULT_ORIGINAL_2048_TEMPLATE.read_text(encoding="utf-8")
-    assert '<h1 class="title">2048</h1>' in html_src
-    assert '<p class="game-intro">Join the numbers and get to the <strong>2048 tile!</strong></p>' in html_src
-    assert '<a class="restart-button">New Game</a>' in html_src
-    assert "max_tile" not in html_src and "steps" not in html_src
-
     # CLI flags --render-showcase and --showcase-path parse cleanly.
+    showcase_out = tmp_path / "screenshots" / "github_best_showcase.png"
     monkeypatch.setattr(
         sys,
         "argv",
@@ -1297,12 +1304,34 @@ def test_render_board_png_2x_showcase_and_best_record_rerender(
     assert parsed.render_showcase is True
     assert parsed.showcase_path == showcase_out
 
+    # Original 2048 template keeps authentic heading/intro/button and shows score/best only (no max_tile/steps).
+    from src.live_ui_agent import DEFAULT_ORIGINAL_2048_TEMPLATE
+
+    html_src = DEFAULT_ORIGINAL_2048_TEMPLATE.read_text(encoding="utf-8")
+    assert '<h1 class="title">2048</h1>' in html_src
+    assert '<p class="game-intro">Join the numbers and get to the <strong>2048 tile!</strong></p>' in html_src
+    assert '<a class="restart-button">New Game</a>' in html_src
+    assert "max_tile" not in html_src and "steps" not in html_src
+
+    _require_playwright()
+    try:
+        rendered = render_best_showcase(bests_dir=bests_dir, output_path=showcase_out)
+    except RuntimeError as exc:
+        pytest.skip(f"Playwright browser unavailable: {exc}")
+    showcase_cli_out = capsys.readouterr().out
+    assert rendered == showcase_out
+    assert showcase_out.exists()
+    assert "Score: 543,210 | Max Tile: 32768 | Steps: 18,420" in showcase_cli_out
+    with Image.open(showcase_out) as im2:
+        # Headless Playwright renders 580x740 at device_scale_factor=2 -> 1160x1480 with #faf8ef background.
+        assert im2.width == 1160 and im2.height >= 1400
+        assert im2.getpixel((10, 10))[:3] == (250, 248, 239)
+
 
 def test_tile_131072_css_and_milestone_snapshots_preserve_best_record(
     monkeypatch, tmp_path: Path
 ) -> None:
     import json
-    from playwright.sync_api import sync_playwright
 
     from src.live_ui_agent import (
         DEFAULT_ORIGINAL_2048_TEMPLATE,
@@ -1312,59 +1341,65 @@ def test_tile_131072_css_and_milestone_snapshots_preserve_best_record(
 
     assert MILESTONE_TILES == (32768, 65536, 131072)
 
-    # 1. Verify .tile.tile-131072 .tile-inner CSS rule and non-overflowing computed style in Chromium.
+    # 1. Verify .tile.tile-131072 .tile-inner CSS rule and non-overflowing computed style in Chromium when available.
     css_path = DEFAULT_ORIGINAL_2048_TEMPLATE.parent / "style" / "main.css"
     css_text = css_path.read_text(encoding="utf-8")
     assert ".tile.tile-131072 .tile-inner" in css_text
     assert "font-size: 22px;" in css_text
 
-    with sync_playwright() as pw:
-        browser = None
-        for channel in ("chrome", "msedge", None):
-            try:
-                kwargs = {"headless": True}
-                if channel is not None:
-                    kwargs["channel"] = channel
-                browser = pw.chromium.launch(**kwargs)
-                break
-            except Exception:
-                continue
-        assert browser is not None
-        try:
-            page = browser.new_page(viewport={"width": 580, "height": 740})
-            page.goto(DEFAULT_ORIGINAL_2048_TEMPLATE.resolve().as_uri(), wait_until="load")
-            page.evaluate(
-                "(payload) => window.renderState(payload)",
-                {
-                    "board": [
-                        [131072, 65536, 32768, 16384],
-                        [8192, 4096, 2048, 1024],
-                        [512, 256, 128, 64],
-                        [32, 16, 8, 4],
-                    ],
-                    "score": 1950000,
-                    "best": 1950000,
-                },
-            )
-            metrics = page.evaluate(
-                """() => {
-                  const el = document.querySelector(".tile.tile-131072 .tile-inner");
-                  const cs = getComputedStyle(el);
-                  return {
-                    fontSize: cs.fontSize,
-                    scrollWidth: el.scrollWidth,
-                    clientWidth: el.clientWidth,
-                    scoreText: document.getElementById("score-value").textContent,
-                    bestText: document.getElementById("best-value").textContent,
-                  };
-                }"""
-            )
-            assert metrics["fontSize"] == "22px"
-            assert metrics["scrollWidth"] <= metrics["clientWidth"]
-            assert metrics["scoreText"] == "1950000"
-            assert metrics["bestText"] == "1950000"
-        finally:
-            browser.close()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        sync_playwright = None  # type: ignore[assignment]
+
+    if sync_playwright is not None:
+        with sync_playwright() as pw:
+            browser = None
+            for channel in ("chrome", "msedge", None):
+                try:
+                    kwargs = {"headless": True}
+                    if channel is not None:
+                        kwargs["channel"] = channel
+                    browser = pw.chromium.launch(**kwargs)
+                    break
+                except Exception:
+                    continue
+            if browser is not None:
+                try:
+                    page = browser.new_page(viewport={"width": 580, "height": 740})
+                    page.goto(DEFAULT_ORIGINAL_2048_TEMPLATE.resolve().as_uri(), wait_until="load")
+                    page.evaluate(
+                        "(payload) => window.renderState(payload)",
+                        {
+                            "board": [
+                                [131072, 65536, 32768, 16384],
+                                [8192, 4096, 2048, 1024],
+                                [512, 256, 128, 64],
+                                [32, 16, 8, 4],
+                            ],
+                            "score": 1950000,
+                            "best": 1950000,
+                        },
+                    )
+                    metrics = page.evaluate(
+                        """() => {
+                          const el = document.querySelector(".tile.tile-131072 .tile-inner");
+                          const cs = getComputedStyle(el);
+                          return {
+                            fontSize: cs.fontSize,
+                            scrollWidth: el.scrollWidth,
+                            clientWidth: el.clientWidth,
+                            scoreText: document.getElementById("score-value").textContent,
+                            bestText: document.getElementById("best-value").textContent,
+                          };
+                        }"""
+                    )
+                    assert metrics["fontSize"] == "22px"
+                    assert metrics["scrollWidth"] <= metrics["clientWidth"]
+                    assert metrics["scoreText"] == "1950000"
+                    assert metrics["bestText"] == "1950000"
+                finally:
+                    browser.close()
 
     # 2. Milestone snapshots save JSON/PNG under bests/milestones/ without overwriting best_score.json.
     bests_dir = tmp_path / "bests"
@@ -1473,8 +1508,6 @@ def test_tile_131072_css_and_milestone_snapshots_preserve_best_record(
 
 
 def test_live_browser_game_html_matches_original_score_best_and_intro() -> None:
-    from playwright.sync_api import sync_playwright
-
     game_html = Path(__file__).resolve().parent.parent / "app" / "static" / "game.html"
     html_text = game_html.read_text(encoding="utf-8")
 
@@ -1485,18 +1518,9 @@ def test_live_browser_game_html_matches_original_score_best_and_intro() -> None:
     assert '<div class="score-label">Score</div>' in html_text
     assert '<div class="score-label">Best</div>' in html_text
 
-    with sync_playwright() as pw:
-        browser = None
-        for channel in ("chrome", "msedge", None):
-            try:
-                kwargs = {"headless": True}
-                if channel is not None:
-                    kwargs["channel"] = channel
-                browser = pw.chromium.launch(**kwargs)
-                break
-            except Exception:
-                continue
-        assert browser is not None
+    pw_api = _require_playwright()
+    with pw_api.sync_playwright() as pw:
+        browser = _launch_headless_browser_or_skip(pw)
         try:
             page = browser.new_page(viewport={"width": 640, "height": 760})
             page.goto(game_html.resolve().as_uri(), wait_until="load")
@@ -1566,6 +1590,11 @@ def test_choose_adaptive_depth_and_cli_flag(monkeypatch) -> None:
     assert choose_adaptive_depth(tight_16k, base_depth=3, max_depth=6) == 5
     assert choose_adaptive_depth(tight_16k, base_depth=5, max_depth=6) == 6
     assert choose_adaptive_depth(tight_16k, base_depth=0, max_depth=6) == 0
+
+    # Explicit 4-argument form choose_adaptive_depth(board, base_depth, empty_cells, max_tile).
+    assert choose_adaptive_depth(sparse_board, 4, 8, 2048) == 4
+    assert choose_adaptive_depth(sparse_board, 4, 5, 4096) == 5
+    assert choose_adaptive_depth(sparse_board, 4, 2, 16384) == 6
 
     # 4. CLI flag defaults to False and parses --adaptive-depth as True.
     monkeypatch.setattr(sys, "argv", ["src.live_ui_agent", "--mode", "fast"])

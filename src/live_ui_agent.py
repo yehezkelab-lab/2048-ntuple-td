@@ -731,6 +731,9 @@ class _Boost8192Tracker:
 def choose_adaptive_depth(
     board: np.ndarray,
     base_depth: int = 4,
+    empty_cells: int | None = None,
+    max_tile: int | None = None,
+    *,
     max_depth: int = 6,
 ) -> int:
     """Increase lookahead_depth when empty cells drop (tighter on 16384+ boards)."""
@@ -739,11 +742,13 @@ def choose_adaptive_depth(
         return base
     cap = max(base, int(max_depth))
     arr = np.asarray(board)
-    empty_cells = int(np.sum(arr == 0))
-    max_tile = int(arr.max()) if arr.size > 0 else 0
-    if empty_cells <= 3 and max_tile >= 16384:
+    eff_empty = int(np.sum(arr == 0)) if empty_cells is None else int(empty_cells)
+    eff_max_tile = (
+        (int(arr.max()) if arr.size > 0 else 0) if max_tile is None else int(max_tile)
+    )
+    if eff_empty <= 3 and eff_max_tile >= 16384:
         return min(base + 2, cap)
-    if empty_cells <= 5:
+    if eff_empty <= 5:
         return min(base + 1, cap)
     return min(base, cap)
 
