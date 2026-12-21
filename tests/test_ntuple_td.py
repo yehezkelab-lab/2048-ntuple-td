@@ -1,0 +1,844 @@
+"""Tests for the Afterstate N-tuple TD evaluator, persistence, and CLI/predict wiring."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+from stable_baselines3 import PPO
+
+from src.env_2048 import ACTION_LEFT, ACTION_RIGHT, ACTION_UP, Env2048
+from src.env_gym_2048 import Gym2048Env
+from src.live_ui_agent import (
+    choose_best_valid_action,
+    parse_args,
+    resolve_ntuple_evaluator,
+    run_fast_local_games,
+)
+from src.ntuple_td import NTupleTDEvaluator, board_to_exponents_bitboard, train_ntuple_td
+from src.predict import evaluate_lookahead_branches, select_lookahead_action
+
+
+def _all_8_symmetries(board: np.ndarray) -> list[np.ndarray]:
+    out: list[np.ndarray] = []
+    for k in range(4):
+        rot = np.rot90(board, k=k)
+        out.append(rot)
+        out.append(np.fliplr(rot))
+    return out
+
+
+def test_ntuple_8_symmetry_invariance_and_td_updates() -> None:
+    evaluator = NTupleTDEvaluator()
+    board = np.array(
+        [
+            [1024, 512, 128, 16],
+            [256, 64, 32, 4],
+            [8, 2, 0, 2],
+            [4, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    assert evaluator.evaluate_afterstate(board) == 0.0
+
+    # TD(0) update moves value toward target and leaves all 8 symmetries identical.
+    td_err = evaluator.update_afterstate(board, target=120.0, lr=0.25)
+    assert td_err == pytest.approx(120.0)
+    base_val = evaluator.evaluate_afterstate(board)
+    assert 0.0 < base_val < 120.0
+    for sym_board in _all_8_symmetries(board):
+        assert evaluator.evaluate_afterstate(sym_board) == pytest.approx(base_val, abs=1e-4)
+
+    # TD(lambda) backward trajectory update updates each visited afterstate.
+    b1 = np.array([[4, 2, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64)
+    b2 = np.array([[8, 2, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64)
+    bb1 = board_to_exponents_bitboard(b1)
+    bb2 = board_to_exponents_bitboard(b2)
+    mean_td = evaluator.update_trajectory_td_lambda([bb1, bb2], [16.0, 32.0], lr=0.2, gamma=1.0, lam=0.5)
+    assert mean_td > 0.0
+    assert evaluator.evaluate_afterstate(b1) > 0.0
+    assert evaluator.evaluate_afterstate(b2) > 0.0
+
+
+def test_ntuple_save_load_roundtrip_and_self_play_trainer(tmp_path: Path) -> None:
+    weights_path = tmp_path / "ntuple_weights.npz"
+    summary = train_ntuple_td(
+        episodes=3,
+        max_steps=15,
+        lr=0.05,
+        lam=0.5,
+        seed=7,
+        save_path=weights_path,
+        verbose=False,
+    )
+    assert summary["episodes"] == 3
+    assert weights_path.exists()
+    meta_path = weights_path.with_suffix(".json")
+    assert meta_path.exists()
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["episodes_trained"] == 3
+    assert meta["total_steps"] > 0
+
+    trained_eval: NTupleTDEvaluator = summary["evaluator"]
+    reloaded = NTupleTDEvaluator.load(weights_path)
+    probe_board = np.array(
+        [
+            [64, 32, 16, 4],
+            [8, 4, 2, 0],
+            [2, 0, 0, 0],
+            [0, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    assert reloaded.evaluate_afterstate(probe_board) == pytest.approx(
+        trained_eval.evaluate_afterstate(probe_board)
+    )
+    assert reloaded.metadata["episodes_trained"] == 3
+
+
+def test_ntuple_predict_and_live_ui_cli_wiring_with_fallback(
+    monkeypatch, capsys, tmp_path: Path
+) -> None:
+    # 1. CLI defaults stay hybrid; --evaluator ntuple and --ntuple-weights parse cleanly.
+    monkeypatch.setattr(sys, "argv", ["src.live_ui_agent", "--mode", "fast"])
+    default_args = parse_args()
+    assert default_args.evaluator == "hybrid"
+    assert default_args.ntuple_weights is None
+
+    weights_path = tmp_path / "custom_ntuple.npz"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "src.live_ui_agent",
+            "--mode",
+            "fast",
+            "--evaluator",
+            "ntuple",
+            "--ntuple-weights",
+            str(weights_path),
+        ],
+    )
+    ntuple_args = parse_args()
+    assert ntuple_args.evaluator == "ntuple"
+    assert ntuple_args.ntuple_weights == weights_path
+
+    # 2. Missing weights file logs clear fallback and degrades gracefully to hybrid.
+    missing_eval_name, missing_ntuple = resolve_ntuple_evaluator(
+        "ntuple", tmp_path / "does_not_exist.npz"
+    )
+    fallback_out = capsys.readouterr().out
+    assert missing_eval_name == "hybrid"
+    assert missing_ntuple is None
+    assert "falling back to hybrid evaluator" in fallback_out
+
+    # 3. With weights trained on a clear target preference, ntuple lookahead follows TD value.
+    ev = NTupleTDEvaluator()
+    board = np.array(
+        [
+            [64, 0, 0, 0],
+            [32, 0, 0, 0],
+            [16, 4, 2, 0],
+            [8, 2, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    after_right, _ = Env2048._simulate_move(board, ACTION_RIGHT)
+    ev.update_afterstate(after_right, target=5000.0, lr=1.0)
+    ev.save(weights_path)
+
+    env = Gym2048Env(seed=0)
+    model = PPO("MlpPolicy", env, verbose=0)
+    env.env.board = board.copy()
+    valid = env.env.get_valid_moves()
+    obs = Gym2048Env._encode_observation(board, valid)
+    mask = np.array([1 if a in valid else 0 for a in range(4)], dtype=np.int8)
+
+    monkeypatch.setattr(
+        "src.predict.get_action_probabilities",
+        lambda _m, _o: np.array([0.85, 0.05, 0.05, 0.05], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        "src.predict._get_batch_state_values",
+        lambda _m, obs_l: [0.0] * len(obs_l),
+    )
+
+    chosen, diag = evaluate_lookahead_branches(
+        model,
+        env,
+        obs,
+        mask,
+        depth=2,
+        rollouts_per_branch=2,
+        horizon=5,
+        evaluator="ntuple",
+        ntuple_evaluator=ev,
+    )
+    assert diag["evaluator"] == "ntuple"
+    assert chosen == ACTION_RIGHT
+
+    # Depth=0 fast N-tuple selection also honors afterstate evaluation directly.
+    assert (
+        select_lookahead_action(
+            model, env, obs, mask, depth=0, evaluator="ntuple", ntuple_evaluator=ev
+        )
+        == ACTION_RIGHT
+    )
+    assert (
+        choose_best_valid_action(
+            model,
+            board,
+            lookahead_depth=2,
+            rollouts_per_branch=2,
+            horizon=5,
+            evaluator="ntuple",
+            ntuple_evaluator=ev,
+        )
+        == ACTION_RIGHT
+    )
+
+    # 4. run_fast_local_games loads N-tuple weights when present and logs it.
+    fast_results = run_fast_local_games(
+        model=model,
+        games=1,
+        lookahead_depth=1,
+        rollouts_per_branch=1,
+        horizon=1,
+        evaluator="ntuple",
+        ntuple_weights_path=weights_path,
+        seed=4,
+        max_steps=4,
+        bests_dir=tmp_path / "bests_ntuple",
+    )
+    run_out = capsys.readouterr().out
+    assert f"Loaded N-tuple TD weights: {weights_path}" in run_out
+    assert fast_results[0]["steps"] == 4
+
+
+def test_ntuple_normalized_step_and_self_play_progress_with_resume(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from src.ntuple_td import parse_args as parse_ntuple_args
+
+    # Normalized update shifts V(board) by exact lr * td_error even on sparse symmetric boards.
+    ev = NTupleTDEvaluator()
+    sparse = np.array(
+        [[4, 2, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    ev.update_afterstate(sparse, target=100.0, lr=0.25)
+    assert ev.evaluate_afterstate(sparse) == pytest.approx(25.0, abs=1e-4)
+
+    # Short self-play learns cleanly beyond the ~2,954 greedy plateau & resumes from checkpoint.
+    ckpt = tmp_path / "ntuple_resume.npz"
+    res1 = train_ntuple_td(
+        episodes=100,
+        lr=0.1,
+        gamma=0.99,
+        lam=0.0,
+        seed=11,
+        save_path=ckpt,
+        verbose=False,
+    )
+    res2 = train_ntuple_td(
+        episodes=100,
+        lr=0.1,
+        gamma=0.99,
+        lam=0.0,
+        seed=12,
+        save_path=ckpt,
+        resume_from=ckpt,
+        verbose=False,
+    )
+    assert res2["evaluator"].metadata["episodes_trained"] == 200
+    first_20_avg = sum(res1["scores"][:20]) / 20.0
+    assert res2["mean_score"] > first_20_avg
+    assert res2["mean_score"] > 3500.0
+    assert max(res1["max_score"], res2["max_score"]) > 3500
+
+    # CLI flags --resume-from and --fresh parse cleanly.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "src.ntuple_td",
+            "--episodes",
+            "100",
+            "--resume-from",
+            str(ckpt),
+            "--fresh",
+        ],
+    )
+    nt_args = parse_ntuple_args()
+    assert nt_args.resume_from == ckpt
+    assert nt_args.fresh is True
+
+
+def test_ntuple_corner_shaping_and_lookahead_corner_stability(monkeypatch) -> None:
+    # 1. Potential-based any-corner shaping lifts self-play corner rate cleanly.
+    res = train_ntuple_td(
+        episodes=60,
+        lr=0.1,
+        gamma=0.99,
+        lam=0.2,
+        corner_shaping=25.0,
+        seed=9,
+        verbose=False,
+    )
+    assert res["corner_rate"] >= 45.0
+
+    # 2. Lookahead in ntuple mode protects 4-corner anchoring even if inner-cell weights are noisy.
+    from src.env_2048 import ACTION_DOWN
+
+    ev = NTupleTDEvaluator()
+    board = np.array(
+        [
+            [1024, 512, 256, 128],
+            [0, 64, 32, 16],
+            [64, 32, 16, 8],
+            [0, 16, 8, 4],
+        ],
+        dtype=np.int64,
+    )
+    # Give ACTION_DOWN (which pulls 1024 out of (0,0) into (2,0)/non-corner) slightly higher noisy TD value.
+    after_down, _ = Env2048._simulate_move(board, ACTION_DOWN)
+    after_left, _ = Env2048._simulate_move(board, ACTION_LEFT)
+    ev.update_afterstate(after_down, target=820.0, lr=1.0)
+    ev.update_afterstate(after_left, target=800.0, lr=1.0)
+
+    env = Gym2048Env(seed=0)
+    model = PPO("MlpPolicy", env, verbose=0)
+    env.env.board = board.copy()
+    valid = env.env.get_valid_moves()
+    obs = Gym2048Env._encode_observation(board, valid)
+    mask = np.array([1 if a in valid else 0 for a in range(4)], dtype=np.int8)
+
+    monkeypatch.setattr(
+        "src.predict.get_action_probabilities",
+        lambda _m, _o: np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        "src.predict._get_batch_state_values",
+        lambda _m, obs_l: [0.0] * len(obs_l),
+    )
+
+    chosen, _ = evaluate_lookahead_branches(
+        model,
+        env,
+        obs,
+        mask,
+        depth=1,
+        rollouts_per_branch=1,
+        horizon=1,
+        evaluator="ntuple",
+        ntuple_evaluator=ev,
+    )
+    assert chosen in (ACTION_UP, ACTION_LEFT)
+    assert chosen != ACTION_DOWN
+
+
+def test_c_dll_parity_training_expectimax_and_python_fallback(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from src.fast_2048 import board_to_bitboard, step_bitboard, valid_moves_bitboard
+    from src.ntuple_td import has_c_backend, step_bitboard_c_wrapper
+
+    assert has_c_backend() is True
+
+    # 1. Exact bitboard step & reward parity across 100 random boards and all 4 directions.
+    rng = np.random.default_rng(123)
+    for _ in range(100):
+        exps = rng.integers(0, 12, size=(4, 4))
+        board = np.where(exps > 0, np.left_shift(1, exps), 0).astype(np.int64)
+        bb = board_to_bitboard(board)
+        assert bb is not None
+        for action in range(4):
+            py_bb, py_rew = step_bitboard(bb, action)
+            c_bb, c_rew = step_bitboard_c_wrapper(bb, action)
+            assert c_bb == py_bb
+            assert c_rew == py_rew
+
+    # 2. Exact eval & normalized TD update parity between C DLL and pure Python.
+    ev_c = NTupleTDEvaluator(use_c=True)
+    ev_py = NTupleTDEvaluator(use_c=False)
+    assert ev_c.using_c_backend is True
+    assert ev_py.using_c_backend is False
+
+    sparse = np.array(
+        [[4, 2, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    dense = np.array(
+        [
+            [2048, 1024, 512, 128],
+            [64, 32, 16, 8],
+            [4, 2, 2, 0],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    for b, tgt in ((sparse, 100.0), (dense, 4500.0)):
+        td_c = ev_c.update_afterstate(b, target=tgt, lr=0.25)
+        td_py = ev_py.update_afterstate(b, target=tgt, lr=0.25)
+        assert td_c == pytest.approx(td_py, abs=1e-4)
+        assert ev_c.evaluate_afterstate(b) == pytest.approx(
+            ev_py.evaluate_afterstate(b), abs=1e-4
+        )
+        assert ev_c.evaluate_afterstate_bitboard(
+            board_to_exponents_bitboard(b)
+        ) == pytest.approx(
+            ev_c._evaluate_afterstate_bitboard_py(board_to_exponents_bitboard(b)),
+            abs=1e-4,
+        )
+
+    # 3. C batch trainer updates weights in-place, persists cleanly, and C Expectimax picks valid move.
+    ckpt = tmp_path / "c_ntuple_test.npz"
+    res = train_ntuple_td(
+        episodes=120,
+        lr=0.1,
+        gamma=0.99,
+        lam=0.2,
+        seed=7,
+        save_path=ckpt,
+        verbose=False,
+        use_c=True,
+    )
+    trained: NTupleTDEvaluator = res["evaluator"]
+    assert res["episodes"] == 120
+    assert trained.metadata["episodes_trained"] == 120
+    assert trained.metadata["total_steps"] > 0
+    assert any(np.count_nonzero(tbl) > 0 for tbl in trained.tables)
+    assert ckpt.exists()
+
+    reloaded = NTupleTDEvaluator.load(ckpt)
+    dense_bb = board_to_exponents_bitboard(dense)
+    assert reloaded.evaluate_afterstate_bitboard(dense_bb) == pytest.approx(
+        trained.evaluate_afterstate_bitboard(dense_bb), abs=1e-5
+    )
+
+    best_act, best_val = reloaded.select_best_move_bitboard(dense_bb, depth=2, discount=0.99)
+    assert best_act in valid_moves_bitboard(dense_bb)
+    assert np.isfinite(best_val)
+
+    # 4. Graceful fallback when C DLL is unavailable.
+    monkeypatch.setattr("src.ntuple_td._C_LIB", None)
+    assert has_c_backend() is False
+    ev_fallback = NTupleTDEvaluator(use_c=True)
+    assert ev_fallback.using_c_backend is False
+    fb_res = train_ntuple_td(
+        episodes=2, max_steps=10, evaluator=ev_fallback, verbose=False, use_c=True
+    )
+    assert fb_res["episodes"] == 2
+
+
+def test_ntuple_resume_path_and_lr_decay_schedule(
+    monkeypatch, capsys, tmp_path: Path
+) -> None:
+    from src.ntuple_td import parse_args as parse_ntuple_args
+
+    base_ckpt = tmp_path / "ntuple_base.npz"
+    out_ckpt = tmp_path / "ntuple_resumed.npz"
+
+    # 1. CLI parses --resume-path and --lr-end cleanly.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "src.ntuple_td",
+            "--episodes",
+            "800000",
+            "--resume-path",
+            str(base_ckpt),
+            "--save-path",
+            str(out_ckpt),
+            "--lr",
+            "0.05",
+            "--lr-end",
+            "0.005",
+        ],
+    )
+    parsed = parse_ntuple_args()
+    assert parsed.episodes == 800000
+    assert parsed.resume_from == base_ckpt
+    assert parsed.save_path == out_ckpt
+    assert parsed.lr == pytest.approx(0.05)
+    assert parsed.lr_end == pytest.approx(0.005)
+
+    # 2. Train initial checkpoint, then resume into a new file with LR decay across chunks.
+    first = train_ntuple_td(
+        episodes=40,
+        lr=0.1,
+        seed=1,
+        save_path=base_ckpt,
+        verbose=False,
+    )
+    assert first["evaluator"].metadata["episodes_trained"] == 40
+    assert first["lr_schedule"] == [pytest.approx(0.1)]
+
+    # Probe weight snapshot before resume to verify weights are preserved & updated.
+    before_eval = NTupleTDEvaluator.load(base_ckpt)
+    before_nonzeros = sum(int(np.count_nonzero(t)) for t in before_eval.tables)
+    assert before_nonzeros > 0
+
+    resumed = train_ntuple_td(
+        episodes=80,
+        lr=0.05,
+        lr_end=0.005,
+        seed=2,
+        resume_path=base_ckpt,
+        save_path=out_ckpt,
+        chunk_size=20,
+        verbose=True,
+    )
+    out_text = capsys.readouterr().out
+    assert f"Resuming N-tuple TD training from {base_ckpt}" in out_text
+    assert "lr=0.0500" in out_text
+    assert "lr=0.0050" in out_text
+
+    sched = resumed["lr_schedule"]
+    assert len(sched) == 4
+    assert sched[0] == pytest.approx(0.05)
+    assert sched[-1] == pytest.approx(0.005)
+    assert all(sched[i] > sched[i + 1] for i in range(len(sched) - 1))
+
+    reloaded = NTupleTDEvaluator.load(out_ckpt)
+    assert reloaded.metadata["episodes_trained"] == 120
+    after_nonzeros = sum(int(np.count_nonzero(t)) for t in reloaded.tables)
+    assert after_nonzeros >= before_nonzeros
+
+
+def test_ntuple_c_expectimax_depth3_depth4_excluded_and_direct_routing() -> None:
+    import time
+
+    from src.fast_2048 import valid_moves_bitboard
+
+    ev = NTupleTDEvaluator(use_c=True)
+    assert ev.using_c_backend is True
+
+    # Tight endgame board with 4 empty cells.
+    tight = np.array(
+        [
+            [4096, 2048, 1024, 512],
+            [256, 128, 64, 32],
+            [16, 8, 4, 0],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    bb = board_to_exponents_bitboard(tight)
+    valid = valid_moves_bitboard(bb)
+    assert len(valid) >= 2
+
+    # Train weights slightly on one afterstate so values are non-trivial.
+    after_right, _ = Env2048._simulate_move(tight, ACTION_RIGHT)
+    ev.update_afterstate(after_right, target=2000.0, lr=1.0)
+
+    # Both depth=3 and depth=4 return valid moves quickly without needing PPO model.
+    for depth in (3, 4):
+        t0 = time.perf_counter()
+        act, score = ev.select_best_move_bitboard(bb, depth=depth, discount=0.99)
+        elapsed = time.perf_counter() - t0
+        assert act in valid
+        assert np.isfinite(score)
+        assert elapsed < 1.0
+
+        # Direct routing via choose_best_valid_action works with model=None and respects excluded_actions.
+        diag: dict[str, object] = {}
+        routed = choose_best_valid_action(
+            None,
+            tight,
+            lookahead_depth=depth,
+            evaluator="ntuple",
+            ntuple_evaluator=ev,
+            diagnostics_out=diag,
+        )
+        assert routed == act
+        assert diag["evaluator"] == "ntuple"
+        assert diag["effective_depth"] == depth
+
+        alt = choose_best_valid_action(
+            None,
+            tight,
+            lookahead_depth=depth,
+            evaluator="ntuple",
+            ntuple_evaluator=ev,
+            excluded_actions={act},
+        )
+        assert alt in valid
+        assert alt != act
+
+
+def test_ntuple_deshape_inference_and_adaptive_depth5() -> None:
+    import time
+
+    from src.env_2048 import ACTION_DOWN
+    from src.fast_2048 import valid_moves_bitboard
+
+    # 1. De-shaping (+phi) recovers corner preference when V_shaped = V_true - phi.
+    ev = NTupleTDEvaluator(use_c=True)
+    board = np.array(
+        [
+            [2048, 1024, 512, 256],
+            [0, 128, 64, 32],
+            [64, 32, 16, 8],
+            [0, 16, 8, 4],
+        ],
+        dtype=np.int64,
+    )
+    after_down, _ = Env2048._simulate_move(board, ACTION_DOWN)  # pulls 2048 out of (0,0)
+    after_left, _ = Env2048._simulate_move(board, ACTION_LEFT)  # keeps 2048 in (0,0)
+    # Give non-corner after_down higher raw V_shaped by +200 (as produced by V_true - phi).
+    ev.update_afterstate(after_down, target=1200.0, lr=1.0)
+    ev.update_afterstate(after_left, target=1000.0, lr=1.0)
+
+    bb = board_to_exponents_bitboard(board)
+    act_raw, _ = ev.select_best_move_bitboard(
+        bb, depth=1, discount=0.99, deshape=False, endgame_depth5=False
+    )
+    act_deshaped, _ = ev.select_best_move_bitboard(
+        bb, depth=1, discount=0.99, deshape=True, corner_shaping=25.0, endgame_depth5=False
+    )
+    assert act_raw == ACTION_DOWN
+    assert act_deshaped != ACTION_DOWN
+
+    # 2. Crowded 2048+ board with adaptive depth=5 runs fast and returns a valid move.
+    crowded = np.array(
+        [
+            [4096, 2048, 1024, 512],
+            [256, 128, 64, 32],
+            [16, 8, 4, 2],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    crowded_bb = board_to_exponents_bitboard(crowded)
+    valid = valid_moves_bitboard(crowded_bb)
+    t0 = time.perf_counter()
+    act_d5, score_d5 = ev.select_best_move_bitboard(
+        crowded_bb,
+        depth=4,
+        discount=0.99,
+        deshape=True,
+        corner_shaping=25.0,
+        endgame_depth5=True,
+    )
+    elapsed = time.perf_counter() - t0
+    assert act_d5 in valid
+    assert np.isfinite(score_d5)
+    assert elapsed < 1.0
+
+
+def test_6tuple_layout_symmetry_c_parity_save_load_and_mismatch_errors(
+    tmp_path: Path,
+) -> None:
+    from src.fast_2048 import valid_moves_bitboard
+    from src.ntuple_td import SIX_TUPLE_TEMPLATES
+
+    # 1. Exact 4x6-tuple geometry & 256 MB RAM sizing.
+    ev6 = NTupleTDEvaluator(layout="6tuple", use_c=True)
+    assert ev6.layout_name == "6tuple"
+    assert ev6.tuples == SIX_TUPLE_TEMPLATES
+    assert all(len(t) == 6 for t in ev6.tuples)
+    assert ev6.memory_bytes == 4 * (16**6) * 4  # 256 MB exact
+    assert ev6.using_c_backend is True
+
+    # 2. Exact C vs Python parity and 8-fold D4 dihedral invariance on 6-tuples.
+    board = np.array(
+        [
+            [8192, 4096, 2048, 512],
+            [256, 128, 64, 32],
+            [16, 8, 4, 2],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    bb = board_to_exponents_bitboard(board)
+    td = ev6.update_afterstate(board, target=2400.0, lr=0.25)
+    assert td == pytest.approx(2400.0, abs=1e-3)
+    c_val = ev6.evaluate_afterstate_bitboard(bb)
+    py_val = ev6._evaluate_afterstate_bitboard_py(bb)
+    assert c_val == pytest.approx(600.0, abs=1e-2)
+    assert c_val == pytest.approx(py_val, abs=1e-4)
+    for sym in _all_8_symmetries(board):
+        assert ev6.evaluate_afterstate(sym) == pytest.approx(c_val, abs=1e-4)
+
+    # 3. C batch trainer + de-shaped depth=4/5 Expectimax work cleanly on 6-tuples.
+    ckpt6 = tmp_path / "ntuple_6tuple_test.npz"
+    res = train_ntuple_td(
+        episodes=10,
+        max_steps=40,
+        lr=0.1,
+        corner_shaping=25.0,
+        seed=5,
+        layout="6tuple",
+        save_path=ckpt6,
+        verbose=False,
+        use_c=True,
+    )
+    assert res["evaluator"].layout_name == "6tuple"
+    assert ckpt6.exists()
+    meta = json.loads(ckpt6.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["version"] == 2
+    assert meta["layout"] == "6tuple"
+    assert meta["corner_shaping"] == pytest.approx(25.0)
+
+    reloaded = NTupleTDEvaluator.load(ckpt6, expected_layout="6tuple")
+    assert reloaded.layout_name == "6tuple"
+    assert reloaded.evaluate_afterstate_bitboard(bb) == pytest.approx(
+        res["evaluator"].evaluate_afterstate_bitboard(bb), abs=1e-5
+    )
+
+    act, score = reloaded.select_best_move_bitboard(
+        bb, depth=4, discount=0.99, deshape=True, endgame_depth5=True
+    )
+    assert act in valid_moves_bitboard(bb)
+    assert np.isfinite(score)
+
+    # 4. Layout mismatch raises a clean ValueError instead of silent corruption.
+    with pytest.raises(ValueError, match="does not match expected layout"):
+        NTupleTDEvaluator.load(ckpt6, expected_layout="compact")
+
+    # 5. Legacy v1 compact checkpoint (models/ntuple_td_c1m.npz if present) still loads cleanly.
+    legacy = Path("models/ntuple_td_c1m.npz")
+    if legacy.exists():
+        legacy_ev = NTupleTDEvaluator.load(legacy)
+        assert legacy_ev.layout_name == "compact"
+        assert legacy_ev.default_deshape_weight == pytest.approx(25.0)
+
+
+def test_6tuple_backoff_residual_fallback_c_parity_and_undiscounted_td(
+    tmp_path: Path,
+) -> None:
+    from src.fast_2048 import valid_moves_bitboard
+
+    ev_c = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    ev_py = NTupleTDEvaluator(layout="6tuple_backoff", use_c=False)
+    assert ev_c.layout_name == "6tuple_backoff"
+    assert ev_c.backoff_split == 4
+    assert len(ev_c.tables) == 8
+    assert ev_c.memory_bytes == (4 * (16**4) + 4 * (16**6)) * 4
+
+    seen_board = np.array(
+        [
+            [8192, 4096, 2048, 512],
+            [256, 128, 64, 32],
+            [16, 8, 4, 2],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    # Flip (1,2) / (2,2) so 6-tuple cells see novel combinations while dense row-0/2x2/L 4-tuples match.
+    unseen_6tuple_board = np.array(
+        [
+            [8192, 4096, 2048, 512],
+            [256, 128, 16, 8],
+            [4, 2, 0, 0],
+            [0, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+
+    td_c = ev_c.update_afterstate(seen_board, target=2000.0, lr=1.0)
+    td_py = ev_py.update_afterstate(seen_board, target=2000.0, lr=1.0)
+    assert td_c == pytest.approx(2000.0, abs=1e-3)
+    assert td_py == pytest.approx(2000.0, abs=1e-3)
+    assert ev_c.evaluate_afterstate(seen_board) == pytest.approx(2000.0, abs=1e-2)
+    assert ev_c.evaluate_afterstate(seen_board) == pytest.approx(
+        ev_py.evaluate_afterstate(seen_board), abs=1e-3
+    )
+
+    # Unseen 6-tuple board retains substantial coarse 4-tuple backoff estimate (far above 0).
+    unseen_val_c = ev_c.evaluate_afterstate(unseen_6tuple_board)
+    unseen_val_py = ev_py.evaluate_afterstate(unseen_6tuple_board)
+    assert unseen_val_c > 100.0
+    assert unseen_val_c == pytest.approx(unseen_val_py, abs=1e-3)
+    for sym in _all_8_symmetries(unseen_6tuple_board):
+        assert ev_c.evaluate_afterstate(sym) == pytest.approx(unseen_val_c, abs=1e-4)
+
+    # Undiscounted TD(0) with corner_shaping=0.0 trains, saves metadata, reloads, and selects valid move.
+    ckpt_b = tmp_path / "ntuple_6t_backoff_g1.npz"
+    res = train_ntuple_td(
+        episodes=15,
+        max_steps=40,
+        lr=0.1,
+        gamma=1.0,
+        lam=0.0,
+        corner_shaping=0.0,
+        seed=9,
+        layout="6tuple_backoff",
+        save_path=ckpt_b,
+        verbose=False,
+        use_c=True,
+    )
+    meta = json.loads(ckpt_b.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["layout"] == "6tuple_backoff"
+    assert meta["backoff_split"] == 4
+    assert meta["gamma"] == pytest.approx(1.0)
+    assert meta["corner_shaping"] == pytest.approx(0.0)
+
+    reloaded = NTupleTDEvaluator.load(ckpt_b, expected_layout="6tuple_backoff")
+    assert reloaded.backoff_split == 4
+    assert reloaded.default_deshape_weight == pytest.approx(0.0)
+
+    bb = board_to_exponents_bitboard(seen_board)
+    act, score = reloaded.select_best_move_bitboard(
+        bb, depth=4, endgame_depth5=True
+    )
+    assert act in valid_moves_bitboard(bb)
+    assert np.isfinite(score)
+
+
+def test_ntuple_endgame_16384_cli_and_latency_on_8192_4096(monkeypatch) -> None:
+    import time
+
+    from src.fast_2048 import valid_moves_bitboard
+
+    monkeypatch.setattr(sys, "argv", ["src.live_ui_agent", "--mode", "fast"])
+    assert parse_args().ntuple_endgame_16384 is False
+
+    monkeypatch.setattr(
+        sys, "argv", ["src.live_ui_agent", "--mode", "fast", "--ntuple-endgame-16384"]
+    )
+    assert parse_args().ntuple_endgame_16384 is True
+
+    ev = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    # Tight 8192 + 4096 board with 3 empty cells -> triggers depth=6 when endgame_16384=True.
+    board_8192_4096 = np.array(
+        [
+            [8192, 4096, 2048, 1024],
+            [512, 256, 128, 64],
+            [32, 16, 8, 4],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    ev.update_afterstate(board_8192_4096, target=160000.0, lr=0.5)
+    bb = board_to_exponents_bitboard(board_8192_4096)
+    valid = valid_moves_bitboard(bb)
+
+    t0 = time.perf_counter()
+    act, score = ev.select_best_move_bitboard(
+        bb,
+        depth=4,
+        discount=1.0,
+        endgame_depth5=True,
+        endgame_16384=True,
+    )
+    elapsed = time.perf_counter() - t0
+    assert act in valid
+    assert np.isfinite(score)
+    assert elapsed < 1.0
+
+    routed = choose_best_valid_action(
+        None,
+        board_8192_4096,
+        lookahead_depth=4,
+        evaluator="ntuple",
+        ntuple_evaluator=ev,
+        ntuple_endgame_16384=True,
+    )
+    assert routed == act

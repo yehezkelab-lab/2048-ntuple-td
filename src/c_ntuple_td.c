@@ -1,0 +1,969 @@
+/*
+ * Native C core for 64-bit bitboard 2048 mechanics, 8-fold symmetric N-tuple TD
+ * evaluation/training, and shallow Expectimax inference.
+ *
+ * Build on Windows with MSVC:
+ *   scripts/build_c_ntuple.ps1
+ */
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#ifdef _WIN32
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
+
+#define MAX_BITBOARD_EXP 15
+#define MAX_TUPLES 16
+#define MAX_TUPLE_LEN 6
+#define TRAJ_CAPACITY 32768
+
+static uint16_t g_row_left[65536];
+static uint16_t g_row_right[65536];
+static uint32_t g_row_reward[65536];
+static int g_tables_ready = 0;
+
+static void ensure_tables_init(void) {
+    if (g_tables_ready) {
+        return;
+    }
+    for (uint32_t code = 0; code < 65536u; ++code) {
+        int cells[4];
+        cells[0] = (int)((code >> 12) & 0xFu);
+        cells[1] = (int)((code >> 8) & 0xFu);
+        cells[2] = (int)((code >> 4) & 0xFu);
+        cells[3] = (int)(code & 0xFu);
+
+        uint32_t rev_code = ((uint32_t)cells[3] << 12)
+                          | ((uint32_t)cells[2] << 8)
+                          | ((uint32_t)cells[1] << 4)
+                          | (uint32_t)cells[0];
+
+        int nz[4];
+        int nz_len = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (cells[i] != 0) {
+                nz[nz_len++] = cells[i];
+            }
+        }
+
+        int merged[4] = {0, 0, 0, 0};
+        int out_len = 0;
+        uint32_t rew = 0u;
+        int i = 0;
+        while (i < nz_len) {
+            if (i + 1 < nz_len && nz[i] == nz[i + 1]) {
+                int new_exp = nz[i] + 1;
+                if (new_exp > MAX_BITBOARD_EXP) {
+                    new_exp = MAX_BITBOARD_EXP;
+                }
+                merged[out_len++] = new_exp;
+                rew += (1u << (nz[i] + 1));
+                i += 2;
+            } else {
+                merged[out_len++] = nz[i];
+                i += 1;
+            }
+        }
+
+        uint16_t left_code = (uint16_t)((merged[0] << 12)
+                                      | (merged[1] << 8)
+                                      | (merged[2] << 4)
+                                      | merged[3]);
+        uint16_t right_code = (uint16_t)((merged[3] << 12)
+                                       | (merged[2] << 8)
+                                       | (merged[1] << 4)
+                                       | merged[0]);
+
+        g_row_left[code] = left_code;
+        g_row_reward[code] = rew;
+        g_row_right[rev_code] = right_code;
+    }
+    g_tables_ready = 1;
+}
+
+static inline uint64_t transpose_bb(uint64_t x) {
+    uint64_t a1 = x & 0xF0F00F0FF0F00F0FULL;
+    uint64_t a2 = x & 0x0000F0F00000F0F0ULL;
+    uint64_t a3 = x & 0x0F0F00000F0F0000ULL;
+    uint64_t a = a1 | (a2 << 12) | (a3 >> 12);
+    uint64_t b1 = a & 0xFF00FF0000FF00FFULL;
+    uint64_t b2 = a & 0x00FF00FF00000000ULL;
+    uint64_t b3 = a & 0x00000000FF00FF00ULL;
+    return b1 | (b2 >> 24) | (b3 << 24);
+}
+
+static inline uint64_t step_bb_internal(uint64_t bb, int action, uint32_t *out_reward) {
+    /* Actions: 0=UP, 1=DOWN, 2=LEFT, 3=RIGHT */
+    if (action == 2) {
+        uint16_t r0 = (uint16_t)((bb >> 48) & 0xFFFFu);
+        uint16_t r1 = (uint16_t)((bb >> 32) & 0xFFFFu);
+        uint16_t r2 = (uint16_t)((bb >> 16) & 0xFFFFu);
+        uint16_t r3 = (uint16_t)(bb & 0xFFFFu);
+        *out_reward = g_row_reward[r0] + g_row_reward[r1] + g_row_reward[r2] + g_row_reward[r3];
+        return ((uint64_t)g_row_left[r0] << 48)
+             | ((uint64_t)g_row_left[r1] << 32)
+             | ((uint64_t)g_row_left[r2] << 16)
+             | (uint64_t)g_row_left[r3];
+    }
+    if (action == 3) {
+        uint16_t r0 = (uint16_t)((bb >> 48) & 0xFFFFu);
+        uint16_t r1 = (uint16_t)((bb >> 32) & 0xFFFFu);
+        uint16_t r2 = (uint16_t)((bb >> 16) & 0xFFFFu);
+        uint16_t r3 = (uint16_t)(bb & 0xFFFFu);
+        *out_reward = g_row_reward[r0] + g_row_reward[r1] + g_row_reward[r2] + g_row_reward[r3];
+        return ((uint64_t)g_row_right[r0] << 48)
+             | ((uint64_t)g_row_right[r1] << 32)
+             | ((uint64_t)g_row_right[r2] << 16)
+             | (uint64_t)g_row_right[r3];
+    }
+    if (action == 0) {
+        uint64_t tb = transpose_bb(bb);
+        uint16_t c0 = (uint16_t)((tb >> 48) & 0xFFFFu);
+        uint16_t c1 = (uint16_t)((tb >> 32) & 0xFFFFu);
+        uint16_t c2 = (uint16_t)((tb >> 16) & 0xFFFFu);
+        uint16_t c3 = (uint16_t)(tb & 0xFFFFu);
+        *out_reward = g_row_reward[c0] + g_row_reward[c1] + g_row_reward[c2] + g_row_reward[c3];
+        uint64_t moved = ((uint64_t)g_row_left[c0] << 48)
+                       | ((uint64_t)g_row_left[c1] << 32)
+                       | ((uint64_t)g_row_left[c2] << 16)
+                       | (uint64_t)g_row_left[c3];
+        return transpose_bb(moved);
+    }
+    if (action == 1) {
+        uint64_t tb = transpose_bb(bb);
+        uint16_t c0 = (uint16_t)((tb >> 48) & 0xFFFFu);
+        uint16_t c1 = (uint16_t)((tb >> 32) & 0xFFFFu);
+        uint16_t c2 = (uint16_t)((tb >> 16) & 0xFFFFu);
+        uint16_t c3 = (uint16_t)(tb & 0xFFFFu);
+        *out_reward = g_row_reward[c0] + g_row_reward[c1] + g_row_reward[c2] + g_row_reward[c3];
+        uint64_t moved = ((uint64_t)g_row_right[c0] << 48)
+                       | ((uint64_t)g_row_right[c1] << 32)
+                       | ((uint64_t)g_row_right[c2] << 16)
+                       | (uint64_t)g_row_right[c3];
+        return transpose_bb(moved);
+    }
+    *out_reward = 0u;
+    return bb;
+}
+
+static inline uint64_t xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static inline double rand_unit(uint64_t *rng) {
+    return (double)(xorshift64(rng) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static inline uint64_t spawn_random_bb(uint64_t bb, uint64_t *rng) {
+    int shifts[16];
+    int n = 0;
+    for (int pos = 0; pos < 16; ++pos) {
+        int shift = (15 - pos) << 2;
+        if (((bb >> shift) & 0xFULL) == 0ULL) {
+            shifts[n++] = shift;
+        }
+    }
+    if (n == 0) {
+        return bb;
+    }
+    int shift = shifts[(int)(xorshift64(rng) % (uint64_t)n)];
+    uint64_t exp = ((xorshift64(rng) % 10ULL) == 0ULL) ? 2ULL : 1ULL;
+    return bb | (exp << shift);
+}
+
+static inline int bitboard_any_corner_potential(
+    uint64_t bb,
+    double corner_shaping,
+    int *out_in_corner,
+    double *out_phi
+) {
+    int max_exp = 0;
+    uint64_t tmp = bb;
+    for (int i = 0; i < 16; ++i) {
+        int exp = (int)(tmp & 0xFULL);
+        if (exp > max_exp) {
+            max_exp = exp;
+        }
+        tmp >>= 4;
+    }
+    int c0 = (int)((bb >> 60) & 0xFULL);
+    int c1 = (int)((bb >> 48) & 0xFULL);
+    int c2 = (int)((bb >> 12) & 0xFULL);
+    int c3 = (int)(bb & 0xFULL);
+    int in_corner = (max_exp > 0) && (max_exp == c0 || max_exp == c1 || max_exp == c2 || max_exp == c3);
+    *out_in_corner = in_corner;
+    if (corner_shaping <= 0.0 || max_exp < 4) {
+        *out_phi = 0.0;
+    } else {
+        *out_phi = corner_shaping * (double)max_exp * (in_corner ? 1.0 : -1.0);
+    }
+    return max_exp;
+}
+
+static inline uint32_t encode_tuple_index(
+    uint64_t bb,
+    const uint8_t *shifts,
+    int tlen,
+    int max_exp
+) {
+    if (max_exp == 15) {
+        if (tlen == 6) {
+            return (((uint32_t)((bb >> shifts[0]) & 0xFULL)) << 20)
+                 | (((uint32_t)((bb >> shifts[1]) & 0xFULL)) << 16)
+                 | (((uint32_t)((bb >> shifts[2]) & 0xFULL)) << 12)
+                 | (((uint32_t)((bb >> shifts[3]) & 0xFULL)) << 8)
+                 | (((uint32_t)((bb >> shifts[4]) & 0xFULL)) << 4)
+                 |  ((uint32_t)((bb >> shifts[5]) & 0xFULL));
+        }
+        if (tlen == 5) {
+            return (((uint32_t)((bb >> shifts[0]) & 0xFULL)) << 16)
+                 | (((uint32_t)((bb >> shifts[1]) & 0xFULL)) << 12)
+                 | (((uint32_t)((bb >> shifts[2]) & 0xFULL)) << 8)
+                 | (((uint32_t)((bb >> shifts[3]) & 0xFULL)) << 4)
+                 |  ((uint32_t)((bb >> shifts[4]) & 0xFULL));
+        }
+        if (tlen == 4) {
+            return (((uint32_t)((bb >> shifts[0]) & 0xFULL)) << 12)
+                 | (((uint32_t)((bb >> shifts[1]) & 0xFULL)) << 8)
+                 | (((uint32_t)((bb >> shifts[2]) & 0xFULL)) << 4)
+                 |  ((uint32_t)((bb >> shifts[3]) & 0xFULL));
+        }
+        uint32_t idx = 0u;
+        for (int k = 0; k < tlen; ++k) {
+            idx = (idx << 4) | (uint32_t)((bb >> shifts[k]) & 0xFULL);
+        }
+        return idx;
+    }
+
+    const uint32_t base = (uint32_t)(max_exp + 1);
+    uint32_t idx = 0u;
+    for (int k = 0; k < tlen; ++k) {
+        uint32_t exp = (uint32_t)((bb >> shifts[k]) & 0xFULL);
+        if (exp > (uint32_t)max_exp) {
+            exp = (uint32_t)max_exp;
+        }
+        idx = idx * base + exp;
+    }
+    return idx;
+}
+
+static inline int validate_tuple_config(int num_tuples, int max_exp, const int *tuple_lens) {
+    if (num_tuples <= 0 || num_tuples > MAX_TUPLES) {
+        return 0;
+    }
+    if (max_exp < 1 || max_exp > MAX_BITBOARD_EXP || tuple_lens == NULL) {
+        return 0;
+    }
+    for (int t = 0; t < num_tuples; ++t) {
+        if (tuple_lens[t] < 1 || tuple_lens[t] > MAX_TUPLE_LEN) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline double eval_range_internal(
+    uint64_t bb,
+    int start_t,
+    int end_t,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts
+) {
+    const int count = end_t - start_t;
+    if (count <= 0) {
+        return 0.0;
+    }
+    double total = 0.0;
+    for (int t = start_t; t < end_t; ++t) {
+        const float *tbl = tables[t];
+        const int tlen = tuple_lens[t];
+        const uint8_t *t_shifts = sym_shifts + (t * 48);
+        for (int s = 0; s < 8; ++s) {
+            uint32_t idx = encode_tuple_index(bb, t_shifts + (s * 6), tlen, max_exp);
+            total += (double)tbl[(size_t)idx];
+        }
+    }
+    return total / (double)(count * 8);
+}
+
+static inline double eval_afterstate_internal(
+    uint64_t bb,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts
+) {
+    if (backoff_split > 0 && backoff_split < num_tuples) {
+        double coarse = eval_range_internal(
+            bb, 0, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+        );
+        double fine = eval_range_internal(
+            bb, backoff_split, num_tuples, max_exp, tables, tuple_lens, sym_shifts
+        );
+        return coarse + fine;
+    }
+    return eval_range_internal(
+        bb, 0, num_tuples, max_exp, tables, tuple_lens, sym_shifts
+    );
+}
+
+static inline void apply_delta_range(
+    uint64_t bb,
+    double td_error,
+    double lr,
+    int start_t,
+    int end_t,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts
+) {
+    const int count = end_t - start_t;
+    if (count <= 0) {
+        return;
+    }
+    uint32_t uniq_idx[MAX_TUPLES][8];
+    int uniq_cnt[MAX_TUPLES][8];
+    int uniq_len[MAX_TUPLES];
+    int sum_sq = 0;
+
+    for (int t = start_t; t < end_t; ++t) {
+        const int tlen = tuple_lens[t];
+        const uint8_t *t_shifts = sym_shifts + (t * 48);
+        int ulen = 0;
+        for (int s = 0; s < 8; ++s) {
+            uint32_t idx = encode_tuple_index(bb, t_shifts + (s * 6), tlen, max_exp);
+            int found = -1;
+            for (int u = 0; u < ulen; ++u) {
+                if (uniq_idx[t][u] == idx) {
+                    found = u;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                uniq_cnt[t][found] += 1;
+            } else {
+                uniq_idx[t][ulen] = idx;
+                uniq_cnt[t][ulen] = 1;
+                ulen += 1;
+            }
+        }
+        uniq_len[t] = ulen;
+        for (int u = 0; u < ulen; ++u) {
+            int c = uniq_cnt[t][u];
+            sum_sq += c * c;
+        }
+    }
+
+    const double num_features = (double)(count * 8);
+    const double step = (lr * num_features / (double)(sum_sq > 0 ? sum_sq : 1)) * td_error;
+    for (int t = start_t; t < end_t; ++t) {
+        float *tbl = tables[t];
+        const int ulen = uniq_len[t];
+        for (int u = 0; u < ulen; ++u) {
+            size_t idx = (size_t)uniq_idx[t][u];
+            tbl[idx] = (float)((double)tbl[idx] + step * (double)uniq_cnt[t][u]);
+        }
+    }
+}
+
+static inline double update_afterstate_internal(
+    uint64_t bb,
+    double target,
+    double lr,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts
+) {
+    if (backoff_split > 0 && backoff_split < num_tuples) {
+        double v_coarse = eval_range_internal(
+            bb, 0, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+        );
+        double v_fine = eval_range_internal(
+            bb, backoff_split, num_tuples, max_exp, tables, tuple_lens, sym_shifts
+        );
+        double td_total = target - (v_coarse + v_fine);
+
+        /* Stage 1: train dense coarse (4-tuple) tables directly toward full target. */
+        double td_coarse = target - v_coarse;
+        apply_delta_range(
+            bb, td_coarse, lr, 0, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+        );
+
+        /* Stage 2: train fine (6-tuple) residual tables toward (target - updated_coarse). */
+        double v_coarse_after = eval_range_internal(
+            bb, 0, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+        );
+        double td_fine = target - (v_coarse_after + v_fine);
+        apply_delta_range(
+            bb, td_fine, lr, backoff_split, num_tuples, max_exp, tables, tuple_lens, sym_shifts
+        );
+        return td_total;
+    }
+
+    double pred = eval_range_internal(
+        bb, 0, num_tuples, max_exp, tables, tuple_lens, sym_shifts
+    );
+    double td_err = target - pred;
+    apply_delta_range(
+        bb, td_err, lr, 0, num_tuples, max_exp, tables, tuple_lens, sym_shifts
+    );
+    return td_err;
+}
+
+EXPORT void init_tables_c(void) {
+    ensure_tables_init();
+}
+
+EXPORT uint64_t step_bitboard_c(uint64_t bb, int action, uint32_t *out_reward) {
+    ensure_tables_init();
+    uint32_t rew = 0u;
+    uint64_t next_bb = step_bb_internal(bb, action, &rew);
+    if (out_reward != NULL) {
+        *out_reward = rew;
+    }
+    return next_bb;
+}
+
+EXPORT double eval_afterstate_c(
+    uint64_t bb,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts
+) {
+    if (!validate_tuple_config(num_tuples, max_exp, tuple_lens)) {
+        return 0.0;
+    }
+    return eval_afterstate_internal(
+        bb, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+    );
+}
+
+EXPORT double update_afterstate_c(
+    uint64_t bb,
+    double target,
+    double lr,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts
+) {
+    if (!validate_tuple_config(num_tuples, max_exp, tuple_lens)) {
+        return 0.0;
+    }
+    return update_afterstate_internal(
+        bb, target, lr, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+    );
+}
+
+EXPORT int train_ntuple_batch_c(
+    int num_episodes,
+    int max_steps,
+    double lr,
+    double gamma,
+    double lam,
+    double epsilon_start,
+    double epsilon_end,
+    double corner_shaping,
+    uint64_t seed,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts,
+    int32_t *out_scores,
+    int32_t *out_max_tiles,
+    int32_t *out_steps,
+    int32_t *out_in_corner
+) {
+    ensure_tables_init();
+    if (num_episodes <= 0 || !validate_tuple_config(num_tuples, max_exp, tuple_lens)) {
+        return 0;
+    }
+
+    int traj_cap = TRAJ_CAPACITY;
+    if (max_steps > 0 && max_steps < traj_cap) {
+        traj_cap = max_steps;
+    }
+    /* Single allocation outside the episode/step loops: zero heap allocations inside training loops. */
+    uint64_t *afterstate_bbs = (uint64_t *)malloc((size_t)traj_cap * sizeof(uint64_t));
+    double *rewards_after = (double *)malloc((size_t)traj_cap * sizeof(double));
+    if (afterstate_bbs == NULL || rewards_after == NULL) {
+        free(afterstate_bbs);
+        free(rewards_after);
+        return -1;
+    }
+
+    uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    const double lam_clamped = lam < 0.0 ? 0.0 : (lam > 1.0 ? 1.0 : lam);
+    const int denom_eps = num_episodes > 1 ? (num_episodes - 1) : 1;
+
+    for (int ep = 0; ep < num_episodes; ++ep) {
+        uint64_t bb = spawn_random_bb(spawn_random_bb(0ULL, &rng), &rng);
+        int32_t ep_score = 0;
+        int32_t ep_steps = 0;
+        int traj_len = 0;
+
+        double progress = (double)ep / (double)denom_eps;
+        double epsilon = epsilon_start + progress * (epsilon_end - epsilon_start);
+        if (epsilon < 0.0) {
+            epsilon = 0.0;
+        }
+
+        int tmp_ic = 0;
+        double prev_phi = 0.0;
+        bitboard_any_corner_potential(bb, corner_shaping, &tmp_ic, &prev_phi);
+
+        while (1) {
+            if (max_steps > 0 && ep_steps >= max_steps) {
+                break;
+            }
+            if (traj_len >= traj_cap) {
+                break;
+            }
+
+            uint64_t cand_bbs[4];
+            uint32_t cand_rews[4];
+            double cand_phis[4];
+            int n_valid = 0;
+
+            uint64_t best_after_bb = bb;
+            uint32_t best_rew = 0u;
+            double best_phi = prev_phi;
+            double best_val = -1e300;
+
+            for (int action = 0; action < 4; ++action) {
+                uint32_t rew = 0u;
+                uint64_t next_bb = step_bb_internal(bb, action, &rew);
+                if (next_bb != bb) {
+                    int ic = 0;
+                    double cand_phi = 0.0;
+                    bitboard_any_corner_potential(next_bb, corner_shaping, &ic, &cand_phi);
+                    double delta_phi = cand_phi - prev_phi;
+                    double val = (double)rew + delta_phi + eval_afterstate_internal(
+                        next_bb, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+                    );
+                    cand_bbs[n_valid] = next_bb;
+                    cand_rews[n_valid] = rew;
+                    cand_phis[n_valid] = cand_phi;
+                    n_valid += 1;
+
+                    if (val > best_val) {
+                        best_val = val;
+                        best_after_bb = next_bb;
+                        best_rew = rew;
+                        best_phi = cand_phi;
+                    }
+                }
+            }
+
+            if (n_valid == 0) {
+                break;
+            }
+
+            if (traj_len > 0) {
+                rewards_after[traj_len - 1] = (double)best_rew + (best_phi - prev_phi);
+            }
+
+            uint64_t chosen_bb = best_after_bb;
+            uint32_t chosen_rew = best_rew;
+            double chosen_phi = best_phi;
+            if (epsilon > 0.0 && n_valid > 1 && rand_unit(&rng) < epsilon) {
+                int r_idx = (int)(xorshift64(&rng) % (uint64_t)n_valid);
+                chosen_bb = cand_bbs[r_idx];
+                chosen_rew = cand_rews[r_idx];
+                chosen_phi = cand_phis[r_idx];
+            }
+
+            prev_phi = chosen_phi;
+            afterstate_bbs[traj_len] = chosen_bb;
+            rewards_after[traj_len] = 0.0;
+            traj_len += 1;
+
+            ep_score += (int32_t)chosen_rew;
+            ep_steps += 1;
+            bb = spawn_random_bb(chosen_bb, &rng);
+        }
+
+        /* Backward TD(lambda) update (exact TD(0) when lam == 0.0). */
+        double next_return = 0.0;
+        double next_value = 0.0;
+        for (int idx = traj_len - 1; idx >= 0; --idx) {
+            uint64_t s_bb = afterstate_bbs[idx];
+            double target = rewards_after[idx] + gamma * (
+                (1.0 - lam_clamped) * next_value + lam_clamped * next_return
+            );
+            update_afterstate_internal(
+                s_bb, target, lr, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+            );
+            next_return = target;
+            next_value = eval_afterstate_internal(
+                s_bb, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+            );
+        }
+
+        int final_in_corner = 0;
+        double unused_phi = 0.0;
+        int final_max_exp = bitboard_any_corner_potential(bb, 0.0, &final_in_corner, &unused_phi);
+        int32_t final_max_tile = final_max_exp > 0 ? (1 << final_max_exp) : 0;
+
+        if (out_scores != NULL) out_scores[ep] = ep_score;
+        if (out_max_tiles != NULL) out_max_tiles[ep] = final_max_tile;
+        if (out_steps != NULL) out_steps[ep] = ep_steps;
+        if (out_in_corner != NULL) out_in_corner[ep] = final_in_corner;
+    }
+
+    free(afterstate_bbs);
+    free(rewards_after);
+    return num_episodes;
+}
+
+#define EMAX_TT_BITS 18
+#define EMAX_TT_SIZE (1u << EMAX_TT_BITS)
+#define EMAX_TT_MASK (EMAX_TT_SIZE - 1u)
+
+typedef struct {
+    uint64_t bb;
+    double val;
+    uint32_t gen;
+    uint8_t rem_depth;
+    uint8_t is_max;
+} EmaxTTEntry;
+
+static EmaxTTEntry g_emax_tt[EMAX_TT_SIZE];
+static uint32_t g_emax_tt_gen = 1u;
+
+static inline uint32_t emax_tt_index(uint64_t bb, int rem_depth, int is_max) {
+    uint64_t h = bb ^ ((uint64_t)((rem_depth << 1) | (is_max & 1)) * 0x9E3779B97F4A7C15ULL);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return (uint32_t)(h & EMAX_TT_MASK);
+}
+
+static inline int count_empty_bb(uint64_t bb) {
+    int n = 0;
+    uint64_t tmp = bb;
+    for (int i = 0; i < 16; ++i) {
+        if ((tmp & 0xFULL) == 0ULL) {
+            n += 1;
+        }
+        tmp >>= 4;
+    }
+    return n;
+}
+
+static inline int top_two_exp_bb(uint64_t bb, int *out_second_exp) {
+    int max1 = 0;
+    int max2 = 0;
+    uint64_t tmp = bb;
+    for (int i = 0; i < 16; ++i) {
+        int e = (int)(tmp & 0xFULL);
+        if (e >= max1) {
+            max2 = max1;
+            max1 = e;
+        } else if (e > max2) {
+            max2 = e;
+        }
+        tmp >>= 4;
+    }
+    if (out_second_exp != NULL) {
+        *out_second_exp = max2;
+    }
+    return max1;
+}
+
+static inline double eval_leaf_internal(
+    uint64_t bb,
+    double corner_shaping,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts
+) {
+    double val = eval_afterstate_internal(
+        bb, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+    );
+    if (corner_shaping > 0.0) {
+        int unused_ic = 0;
+        double phi = 0.0;
+        bitboard_any_corner_potential(bb, corner_shaping, &unused_ic, &phi);
+        val += phi;
+    }
+    return val;
+}
+
+static double expectimax_rec(
+    uint64_t bb,
+    int rem_depth,
+    int is_max_node,
+    double cprob,
+    double cprob_thresh,
+    double discount,
+    double corner_shaping,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts,
+    int *out_exact
+) {
+    if (rem_depth <= 0) {
+        *out_exact = 1;
+        return eval_leaf_internal(
+            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+        );
+    }
+
+    if (!is_max_node && cprob < cprob_thresh) {
+        /* Chance node always receives a true afterstate; terminate rare subtrees cleanly. */
+        *out_exact = 0;
+        return eval_leaf_internal(
+            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+        );
+    }
+
+    uint32_t slot = emax_tt_index(bb, rem_depth, is_max_node);
+    EmaxTTEntry *entry = &g_emax_tt[slot];
+    if (entry->gen == g_emax_tt_gen
+        && entry->bb == bb
+        && entry->rem_depth == (uint8_t)rem_depth
+        && entry->is_max == (uint8_t)is_max_node) {
+        *out_exact = 1;
+        return entry->val;
+    }
+
+    if (is_max_node) {
+        double best_val = -1e300;
+        int any_valid = 0;
+        int all_exact = 1;
+        for (int action = 0; action < 4; ++action) {
+            uint32_t rew = 0u;
+            uint64_t cand_bb = step_bb_internal(bb, action, &rew);
+            if (cand_bb != bb) {
+                any_valid = 1;
+                int child_exact = 1;
+                double child = expectimax_rec(
+                    cand_bb, rem_depth - 1, 0, cprob, cprob_thresh, discount, corner_shaping,
+                    num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &child_exact
+                );
+                all_exact &= child_exact;
+                double total = (double)rew + discount * child;
+                if (total > best_val) {
+                    best_val = total;
+                }
+            }
+        }
+        double res = any_valid ? best_val : 0.0;
+        int exact = any_valid ? all_exact : 1;
+        if (exact) {
+            entry->bb = bb;
+            entry->val = res;
+            entry->gen = g_emax_tt_gen;
+            entry->rem_depth = (uint8_t)rem_depth;
+            entry->is_max = 1u;
+        }
+        *out_exact = exact;
+        return res;
+    }
+
+    /* Chance node on afterstate: exact expectation over all empty cells (2 @ 0.9, 4 @ 0.1). */
+    int shifts[16];
+    int n_empty = 0;
+    for (int pos = 0; pos < 16; ++pos) {
+        int sh = (15 - pos) << 2;
+        if (((bb >> sh) & 0xFULL) == 0ULL) {
+            shifts[n_empty++] = sh;
+        }
+    }
+    if (n_empty == 0) {
+        *out_exact = 1;
+        return eval_leaf_internal(
+            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+        );
+    }
+
+    const double inv_n = 1.0 / (double)n_empty;
+    const double p2 = cprob * (0.9 * inv_n);
+    const double p4 = cprob * (0.1 * inv_n);
+    double sum_expected = 0.0;
+    int all_exact = 1;
+
+    for (int i = 0; i < n_empty; ++i) {
+        int ex2 = 1;
+        int ex4 = 1;
+        uint64_t bb2 = bb | (1ULL << shifts[i]);
+        double v2 = expectimax_rec(
+            bb2, rem_depth - 1, 1, p2, cprob_thresh, discount, corner_shaping,
+            num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex2
+        );
+        uint64_t bb4 = bb | (2ULL << shifts[i]);
+        double v4 = expectimax_rec(
+            bb4, rem_depth - 1, 1, p4, cprob_thresh, discount, corner_shaping,
+            num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex4
+        );
+        all_exact &= (ex2 & ex4);
+        sum_expected += 0.9 * v2 + 0.1 * v4;
+    }
+
+    double res = sum_expected * inv_n;
+    if (all_exact) {
+        entry->bb = bb;
+        entry->val = res;
+        entry->gen = g_emax_tt_gen;
+        entry->rem_depth = (uint8_t)rem_depth;
+        entry->is_max = 0u;
+    }
+    *out_exact = all_exact;
+    return res;
+}
+
+EXPORT int expectimax_best_move_c(
+    uint64_t bb,
+    int depth,
+    double discount,
+    uint32_t excluded_mask,
+    double corner_shaping,
+    int endgame_depth5,
+    int endgame_16384,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts,
+    double *out_best_score
+) {
+    ensure_tables_init();
+    if (!validate_tuple_config(num_tuples, max_exp, tuple_lens)) {
+        return -1;
+    }
+    int clamped_depth = depth < 1 ? 1 : (depth > 6 ? 6 : depth);
+    int root_empty = count_empty_bb(bb);
+    int root_second_exp = 0;
+    int root_max_exp = top_two_exp_bb(bb, &root_second_exp);
+    int boost_16384_active = 0;
+
+    if (endgame_depth5 != 0 && clamped_depth == 4) {
+        if (root_empty <= 3 || (root_max_exp >= 11 && root_empty <= 4)) {
+            clamped_depth = 5;
+        }
+    }
+    if (endgame_16384 != 0 && depth >= 4 && root_max_exp >= 13 && root_second_exp >= 12) {
+        boost_16384_active = 1;
+        if (root_empty <= 3) {
+            if (clamped_depth < 6) {
+                clamped_depth = 6;
+            }
+        } else if (root_empty <= 6) {
+            if (clamped_depth < 5) {
+                clamped_depth = 5;
+            }
+        }
+    }
+    /* Every depth always terminates on a true afterstate (extra_plies is even: 0, 2, 4, 6, 8, 10). */
+    int extra_plies = (clamped_depth - 1) * 2;
+
+    g_emax_tt_gen += 1u;
+    if (g_emax_tt_gen == 0u) {
+        memset(g_emax_tt, 0, sizeof(g_emax_tt));
+        g_emax_tt_gen = 1u;
+    }
+
+    double cprob_thresh = 0.0;
+    if (clamped_depth == 3) {
+        cprob_thresh = (root_empty <= 8) ? 0.0001 : 0.010;
+    } else if (clamped_depth == 4) {
+        if (root_empty <= 4) {
+            cprob_thresh = 0.0010;
+        } else if (root_empty <= 6) {
+            cprob_thresh = 0.0025;
+        } else if (root_empty <= 8) {
+            cprob_thresh = 0.0060;
+        } else {
+            cprob_thresh = 0.0150;
+        }
+    } else if (clamped_depth == 5) {
+        if (boost_16384_active) {
+            if (root_empty <= 4) {
+                cprob_thresh = 0.0012;
+            } else if (root_empty == 5) {
+                cprob_thresh = 0.0035;
+            } else {
+                cprob_thresh = 0.0070;
+            }
+        } else {
+            if (root_empty <= 3) {
+                cprob_thresh = 0.0020;
+            } else if (root_empty == 4) {
+                cprob_thresh = 0.0040;
+            } else if (root_empty == 5) {
+                cprob_thresh = 0.0080;
+            } else {
+                cprob_thresh = 0.0150;
+            }
+        }
+    } else if (clamped_depth >= 6) {
+        if (root_empty <= 2) {
+            cprob_thresh = 0.0012;
+        } else if (root_empty == 3) {
+            cprob_thresh = 0.0025;
+        } else {
+            cprob_thresh = 0.0060;
+        }
+    }
+
+    int best_action = -1;
+    double best_val = -1e300;
+    for (int action = 0; action < 4; ++action) {
+        if ((excluded_mask & (1u << action)) != 0u) {
+            continue;
+        }
+        uint32_t rew = 0u;
+        uint64_t after_bb = step_bb_internal(bb, action, &rew);
+        if (after_bb != bb) {
+            int unused_exact = 1;
+            double future = expectimax_rec(
+                after_bb, extra_plies, 0, 1.0, cprob_thresh, discount, corner_shaping,
+                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &unused_exact
+            );
+            double total = (double)rew + discount * future;
+            if (total > best_val) {
+                best_val = total;
+                best_action = action;
+            }
+        }
+    }
+    if (out_best_score != NULL) {
+        *out_best_score = best_action >= 0 ? best_val : 0.0;
+    }
+    return best_action;
+}
