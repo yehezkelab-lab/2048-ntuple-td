@@ -10,6 +10,14 @@ A complete 4×4 **2048** engine, 64-bit bitboard simulator, **C-accelerated 6-tu
 
 ![2048 Best Run Showcase — Score 366,280 (16384 + 8192 + 4096)](screenshots/github_best_showcase.png)
 
+## Weights & Quickstart
+
+Download `ntuple_td_6t_backoff_g1_2m5.npz` (and companion `ntuple_td_6t_backoff_g1_2m5.json` if provided) from the [GitHub Releases](https://github.com/yehezkelab-lab/2048-ntuple-td/releases) page, place it inside `models/`, and run:
+
+```powershell
+python -m src.live_ui_agent --mode fast --games 50 --seed 450 --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384
+```
+
 ## Architecture
 
 ```text
