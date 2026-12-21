@@ -1643,3 +1643,54 @@ def test_choose_adaptive_depth_and_cli_flag(monkeypatch) -> None:
         adaptive_depth=True,
     )
     assert seen_depths == [4, 6]
+
+
+def test_tk_ui_runs_with_ntuple_without_ppo_model(tmp_path: Path) -> None:
+    from src.ntuple_td import NTupleTDEvaluator
+
+    weights_path = tmp_path / "dummy_ntuple.npz"
+    NTupleTDEvaluator().save(weights_path)
+    missing_ppo_reloader = ModelReloader(
+        best_model_path=tmp_path / "missing_best.zip",
+        default_model_path=tmp_path / "missing_default.zip",
+    )
+    app = LiveTk2048App(
+        reloader=missing_ppo_reloader,
+        delay=0.0,
+        lookahead_depth=2,
+        evaluator="ntuple",
+        ntuple_weights_path=weights_path,
+        ntuple_endgame_16384=True,
+        adaptive_depth=True,
+        seed=0,
+        max_steps=0,
+        auto_close=True,
+        bests_dir=tmp_path / "bests_tk_ntuple",
+    )
+    result = app.run()
+    assert result["steps"] == 0
+    assert app.model is None
+    assert app.evaluator == "ntuple"
+
+
+def test_browser_mode_missing_playwright_gives_clear_message(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from src.ntuple_td import NTupleTDEvaluator
+
+    weights_path = tmp_path / "dummy_ntuple.npz"
+    NTupleTDEvaluator().save(weights_path)
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        run_browser_ui_agent(
+            evaluator="ntuple",
+            ntuple_weights_path=weights_path,
+            games=1,
+            bests_dir=tmp_path / "bests_missing_pw",
+        )
+    msg = str(exc_info.value)
+    assert "pip install playwright" in msg
+    assert "python -m playwright install chromium" in msg
+    assert "--mode tk" in msg

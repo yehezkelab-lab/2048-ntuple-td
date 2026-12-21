@@ -10,21 +10,44 @@ A complete 4×4 **2048** engine, 64-bit bitboard simulator, **C-accelerated 6-tu
 
 ![2048 Best Run Showcase — Score 366,280 (16384 + 8192 + 4096)](screenshots/github_best_showcase.png)
 
-## Clone & Run (Weights & Quickstart)
+## Weights & Quickstart
 
-1. Clone and install dependencies:
+Go from zero to watching the AI play live in 3 steps:
+
+### Step 1: Clone, Create Virtualenv, Install & Build C Engine
 ```powershell
 git clone https://github.com/yehezkelab-lab/2048-ntuple-td.git
 cd 2048-ntuple-td
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-mkdir models
-```
-2. Download both `ntuple_td_6t_backoff_g1_2m5.npz` and `ntuple_td_6t_backoff_g1_2m5.json` from the **`v1.0.0`** [GitHub Releases](https://github.com/yehezkelab-lab/2048-ntuple-td/releases) page into `models/`.
-3. Build the native C backend (optional, required for high-speed search and C-backend parity tests) and run the agent:
-```powershell
 .\scripts\build_c_ntuple.ps1
+```
+> Note: `.\scripts\build_c_ntuple.ps1` compiles `src/c_ntuple_td.dll` via MSVC Build Tools for fast C-level Expectimax search (optional—pure-Python fallback also runs automatically).
+
+### Step 2: Fetch Pre-Trained `v1.0.0` Weights
+```powershell
+.\scripts\setup_weights.ps1
+```
+> Or download both `ntuple_td_6t_backoff_g1_2m5.npz` and `ntuple_td_6t_backoff_g1_2m5.json` manually from the **`v1.0.0`** [GitHub Releases](https://github.com/yehezkelab-lab/2048-ntuple-td/releases) page and place them inside `models/`.
+
+### Step 3: Watch the AI Play Live
+- **Option A — Instant GUI (`--mode tk`, zero extra dependencies):**
+```powershell
+python -m src.live_ui_agent --mode tk --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth
+```
+
+- **Option B — Original 1:1 2048 Browser UI (`--mode browser`):**
+```powershell
+pip install playwright
+python -m playwright install chromium
+python -m src.live_ui_agent --mode browser --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth --delay 0.02
+```
+
+- **Option C — Fast Headless Benchmark (`--mode fast`) & Tests:**
+```powershell
 python -m pytest -q
-python -m src.live_ui_agent --mode fast --games 50 --seed 450 --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384
+python -m src.live_ui_agent --mode fast --games 50 --seed 450 --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth
 ```
 
 ## Architecture

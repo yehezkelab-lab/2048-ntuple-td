@@ -884,10 +884,21 @@ class LiveTk2048App:
         auto_close: bool = False,
         bests_dir: Path = DEFAULT_BESTS_DIR,
     ) -> None:
+        self.evaluator, self.ntuple_evaluator = resolve_ntuple_evaluator(
+            evaluator, ntuple_weights_path, ntuple_evaluator
+        )
         if model is None:
             active_reloader = reloader or ModelReloader(explicit_path=model_path)
-            model, reloaded = active_reloader.get_model()
-            self.loaded_model_path = active_reloader.loaded_path
+            if self.evaluator == "ntuple" and self.ntuple_evaluator is not None:
+                try:
+                    model, reloaded = active_reloader.get_model()
+                    self.loaded_model_path = active_reloader.loaded_path
+                except (FileNotFoundError, ImportError):
+                    model, reloaded = None, False
+                    self.loaded_model_path = None
+            else:
+                model, reloaded = active_reloader.get_model()
+                self.loaded_model_path = active_reloader.loaded_path
             if reloaded and self.loaded_model_path is not None:
                 print(f"Loaded checkpoint for tk UI: {self.loaded_model_path}")
         else:
@@ -898,9 +909,6 @@ class LiveTk2048App:
         self.rollouts_per_branch = int(rollouts_per_branch)
         self.horizon = int(horizon)
         self.ppo_endgame_scale = float(ppo_endgame_scale)
-        self.evaluator, self.ntuple_evaluator = resolve_ntuple_evaluator(
-            evaluator, ntuple_weights_path, ntuple_evaluator
-        )
         self.ntuple_deshape = bool(ntuple_deshape)
         self.ntuple_endgame_depth5 = bool(ntuple_endgame_depth5)
         self.ntuple_endgame_16384 = bool(ntuple_endgame_16384)
@@ -1562,7 +1570,16 @@ def run_browser_ui_agent(
     reloader: ModelReloader | None = None,
 ) -> list[dict[str, Any]]:
     """Connect Playwright to a live browser 2048 UI, playing consecutive games."""
-    from playwright.sync_api import sync_playwright
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RuntimeError(
+            "Browser mode requires Playwright and Chromium.\n"
+            "Install them with:\n"
+            "  pip install playwright\n"
+            "  python -m playwright install chromium\n"
+            "Or run the zero-extra-deps Tkinter GUI instead (--mode tk)."
+        ) from exc
 
     active_eval, active_ntuple = resolve_ntuple_evaluator(
         evaluator, ntuple_weights_path, ntuple_evaluator
@@ -1592,7 +1609,9 @@ def run_browser_ui_agent(
                     continue
             if browser is None:
                 raise RuntimeError(
-                    "Could not launch Chrome, Edge, or Chromium via Playwright."
+                    "Could not launch Chrome, Edge, or Chromium via Playwright. "
+                    "Install Chromium with: python -m playwright install chromium "
+                    "(or run instant local GUI with --mode tk)."
                 )
 
             page = browser.new_page(viewport={"width": 640, "height": 760})
@@ -2184,25 +2203,29 @@ if __name__ == "__main__":
             bests_dir=args.bests_dir,
         )
     else:
-        run_browser_ui_agent(
-            reloader=reloader,
-            url=args.url,
-            delay=args.delay,
-            lookahead_depth=args.lookahead_depth,
-            rollouts_per_branch=args.rollouts_per_branch,
-            horizon=args.horizon,
-            ppo_endgame_scale=args.ppo_endgame_scale,
-            evaluator=args.evaluator,
-            ntuple_weights_path=args.ntuple_weights,
-            ntuple_deshape=ntuple_deshape,
-            ntuple_endgame_depth5=ntuple_endgame_depth5,
-            ntuple_endgame_16384=ntuple_endgame_16384,
-            adaptive_depth=adaptive_depth,
-            headless=args.headless,
-            max_steps=args.max_steps,
-            games=args.games,
-            bests_dir=args.bests_dir,
-            screenshot_tile=args.screenshot_tile,
-            screenshots_dir=args.screenshots_dir,
-            stop_on_screenshot=args.stop_on_screenshot,
-        )
+        try:
+            run_browser_ui_agent(
+                reloader=reloader,
+                url=args.url,
+                delay=args.delay,
+                lookahead_depth=args.lookahead_depth,
+                rollouts_per_branch=args.rollouts_per_branch,
+                horizon=args.horizon,
+                ppo_endgame_scale=args.ppo_endgame_scale,
+                evaluator=args.evaluator,
+                ntuple_weights_path=args.ntuple_weights,
+                ntuple_deshape=ntuple_deshape,
+                ntuple_endgame_depth5=ntuple_endgame_depth5,
+                ntuple_endgame_16384=ntuple_endgame_16384,
+                adaptive_depth=adaptive_depth,
+                headless=args.headless,
+                max_steps=args.max_steps,
+                games=args.games,
+                bests_dir=args.bests_dir,
+                screenshot_tile=args.screenshot_tile,
+                screenshots_dir=args.screenshots_dir,
+                stop_on_screenshot=args.stop_on_screenshot,
+            )
+        except RuntimeError as exc:
+            print(f"[browser mode] {exc}", file=sys.stderr)
+            raise SystemExit(1)
