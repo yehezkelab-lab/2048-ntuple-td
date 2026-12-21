@@ -10,11 +10,20 @@ A complete 4×4 **2048** engine, 64-bit bitboard simulator, **C-accelerated 6-tu
 
 ![2048 Best Run Showcase — Score 366,280 (16384 + 8192 + 4096)](screenshots/github_best_showcase.png)
 
-## Weights & Quickstart
+## Clone & Run (Weights & Quickstart)
 
-Download `ntuple_td_6t_backoff_g1_2m5.npz` (and companion `ntuple_td_6t_backoff_g1_2m5.json` if provided) from the [GitHub Releases](https://github.com/yehezkelab-lab/2048-ntuple-td/releases) page, place it inside `models/`, and run:
-
+1. Clone and install dependencies:
 ```powershell
+git clone https://github.com/yehezkelab-lab/2048-ntuple-td.git
+cd 2048-ntuple-td
+pip install -r requirements.txt
+mkdir models
+```
+2. Download both `ntuple_td_6t_backoff_g1_2m5.npz` and `ntuple_td_6t_backoff_g1_2m5.json` from the **`v1.0.0`** [GitHub Releases](https://github.com/yehezkelab-lab/2048-ntuple-td/releases) page into `models/`.
+3. Build the native C backend (optional, required for high-speed search and C-backend parity tests) and run the agent:
+```powershell
+.\scripts\build_c_ntuple.ps1
+python -m pytest -q
 python -m src.live_ui_agent --mode fast --games 50 --seed 450 --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384
 ```
 

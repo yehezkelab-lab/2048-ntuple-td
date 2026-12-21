@@ -341,12 +341,23 @@ def test_ntuple_corner_shaping_and_lookahead_corner_stability(monkeypatch) -> No
     assert chosen != ACTION_DOWN
 
 
+def _require_c_backend() -> None:
+    from src.ntuple_td import has_c_backend
+
+    if not has_c_backend():
+        pytest.skip(
+            "Native C DLL backend (src/c_ntuple_td.dll) not built; "
+            "run .\\scripts\\build_c_ntuple.ps1 to enable C-backend tests."
+        )
+
+
 def test_c_dll_parity_training_expectimax_and_python_fallback(
     monkeypatch, tmp_path: Path
 ) -> None:
     from src.fast_2048 import board_to_bitboard, step_bitboard, valid_moves_bitboard
     from src.ntuple_td import has_c_backend, step_bitboard_c_wrapper
 
+    _require_c_backend()
     assert has_c_backend() is True
 
     # 1. Exact bitboard step & reward parity across 100 random boards and all 4 directions.
@@ -468,7 +479,9 @@ def test_ntuple_resume_path_and_lr_decay_schedule(
     assert parsed.lr == pytest.approx(0.05)
     assert parsed.lr_end == pytest.approx(0.005)
 
-    # 2. Train initial checkpoint, then resume into a new file with LR decay across chunks.
+    # 2. Train initial checkpoint, then resume into a new file with LR decay across chunks/episodes.
+    from src.ntuple_td import has_c_backend
+
     first = train_ntuple_td(
         episodes=40,
         lr=0.1,
@@ -477,7 +490,11 @@ def test_ntuple_resume_path_and_lr_decay_schedule(
         verbose=False,
     )
     assert first["evaluator"].metadata["episodes_trained"] == 40
-    assert first["lr_schedule"] == [pytest.approx(0.1)]
+    if has_c_backend():
+        assert first["lr_schedule"] == [pytest.approx(0.1)]
+    else:
+        assert len(first["lr_schedule"]) == 40
+        assert all(val == pytest.approx(0.1) for val in first["lr_schedule"])
 
     # Probe weight snapshot before resume to verify weights are preserved & updated.
     before_eval = NTupleTDEvaluator.load(base_ckpt)
@@ -496,11 +513,13 @@ def test_ntuple_resume_path_and_lr_decay_schedule(
     )
     out_text = capsys.readouterr().out
     assert f"Resuming N-tuple TD training from {base_ckpt}" in out_text
-    assert "lr=0.0500" in out_text
+    if has_c_backend():
+        assert "lr=0.0500" in out_text
     assert "lr=0.0050" in out_text
 
     sched = resumed["lr_schedule"]
-    assert len(sched) == 4
+    expected_sched_len = 4 if has_c_backend() else 80
+    assert len(sched) == expected_sched_len
     assert sched[0] == pytest.approx(0.05)
     assert sched[-1] == pytest.approx(0.005)
     assert all(sched[i] > sched[i + 1] for i in range(len(sched) - 1))
@@ -516,6 +535,7 @@ def test_ntuple_c_expectimax_depth3_depth4_excluded_and_direct_routing() -> None
 
     from src.fast_2048 import valid_moves_bitboard
 
+    _require_c_backend()
     ev = NTupleTDEvaluator(use_c=True)
     assert ev.using_c_backend is True
 
@@ -578,6 +598,7 @@ def test_ntuple_deshape_inference_and_adaptive_depth5() -> None:
     from src.env_2048 import ACTION_DOWN
     from src.fast_2048 import valid_moves_bitboard
 
+    _require_c_backend()
     # 1. De-shaping (+phi) recovers corner preference when V_shaped = V_true - phi.
     ev = NTupleTDEvaluator(use_c=True)
     board = np.array(
@@ -638,6 +659,7 @@ def test_6tuple_layout_symmetry_c_parity_save_load_and_mismatch_errors(
     from src.fast_2048 import valid_moves_bitboard
     from src.ntuple_td import SIX_TUPLE_TEMPLATES
 
+    _require_c_backend()
     # 1. Exact 4x6-tuple geometry & 256 MB RAM sizing.
     ev6 = NTupleTDEvaluator(layout="6tuple", use_c=True)
     assert ev6.layout_name == "6tuple"
@@ -715,6 +737,7 @@ def test_6tuple_backoff_residual_fallback_c_parity_and_undiscounted_td(
 ) -> None:
     from src.fast_2048 import valid_moves_bitboard
 
+    _require_c_backend()
     ev_c = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
     ev_py = NTupleTDEvaluator(layout="6tuple_backoff", use_c=False)
     assert ev_c.layout_name == "6tuple_backoff"
@@ -805,6 +828,7 @@ def test_ntuple_endgame_16384_cli_and_latency_on_8192_4096(monkeypatch) -> None:
     )
     assert parse_args().ntuple_endgame_16384 is True
 
+    _require_c_backend()
     ev = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
     # Tight 8192 + 4096 board with 3 empty cells -> triggers depth=6 when endgame_16384=True.
     board_8192_4096 = np.array(
