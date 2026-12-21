@@ -1,0 +1,22 @@
+# Bytecode & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Heavy logs, backups, & temporary C build artifacts
+logs/*.log
+logs/*.png
+backups/
+build_c_tmp/
+src/*.dll
+src/*.dll*.old
+*.obj
+*.lib
+*.exp
+*.pdb
+
+# Large N-Tuple weight archives & ephemeral local screenshots
+models/*.npz
+bests/*.png
+bests/milestones/
+!screenshots/github_best_showcase.png

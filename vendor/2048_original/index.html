@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>2048</title>
+  <link href="style/main.css" rel="stylesheet" type="text/css" />
+</head>
+<body>
+  <div class="container">
+    <div class="heading">
+      <h1 class="title">2048</h1>
+      <div class="scores-container">
+        <div class="score-container" id="score-value">0</div>
+        <div class="best-container" id="best-value">0</div>
+      </div>
+    </div>
+
+    <div class="above-game">
+      <p class="game-intro">Join the numbers and get to the <strong>2048 tile!</strong></p>
+      <a class="restart-button">New Game</a>
+    </div>
+
+    <div class="game-container">
+      <div class="grid-container">
+        <div class="grid-row">
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+        </div>
+        <div class="grid-row">
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+        </div>
+        <div class="grid-row">
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+        </div>
+        <div class="grid-row">
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+          <div class="grid-cell"></div>
+        </div>
+      </div>
+
+      <div class="tile-container" id="tile-container"></div>
+    </div>
+  </div>
+
+  <script>
+    window.renderState = function ({ board, score, best }) {
+      const scoreEl = document.getElementById("score-value");
+      const bestEl = document.getElementById("best-value");
+      const tileContainer = document.getElementById("tile-container");
+      scoreEl.textContent = String(score ?? 0);
+      bestEl.textContent = String(best ?? score ?? 0);
+      tileContainer.innerHTML = "";
+
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          const val = Number((board && board[r] && board[r][c]) || 0);
+          if (val <= 0) continue;
+
+          const wrapper = document.createElement("div");
+          const classes = ["tile", `tile-${val}`, `tile-position-${c + 1}-${r + 1}`];
+          if (val > 2048) {
+            classes.push("tile-super");
+          }
+          wrapper.className = classes.join(" ");
+
+          const inner = document.createElement("div");
+          inner.className = "tile-inner";
+          inner.textContent = String(val);
+
+          wrapper.appendChild(inner);
+          tileContainer.appendChild(wrapper);
+        }
+      }
+    };
+  </script>
+</body>
+</html>
