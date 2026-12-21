@@ -14,7 +14,7 @@ A complete 4×4 **2048** engine, 64-bit bitboard simulator, **C-accelerated 6-tu
 
 Go from zero to watching the AI play live in 3 steps:
 
-### Step 1: Clone, Create Virtualenv, Install & Build C Engine
+### Step 1: Clone, Install & Build C Engine
 ```powershell
 git clone https://github.com/yehezkelab-lab/2048-ntuple-td.git
 cd 2048-ntuple-td
@@ -22,8 +22,10 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 .\scripts\build_c_ntuple.ps1
+pip install playwright
+python -m playwright install chromium
 ```
-> Note: `.\scripts\build_c_ntuple.ps1` compiles `src/c_ntuple_td.dll` via MSVC Build Tools for fast C-level Expectimax search (optional—pure-Python fallback also runs automatically).
+> Note: `.\scripts\build_c_ntuple.ps1` compiles `src/c_ntuple_td.dll` via MSVC Build Tools for high-speed C Expectimax search (optional—pure-Python fallback also runs automatically). `playwright` + Chromium power the live browser UI below.
 
 ### Step 2: Fetch Pre-Trained `v1.0.0` Weights
 ```powershell
@@ -31,20 +33,19 @@ pip install -r requirements.txt
 ```
 > Or download both `ntuple_td_6t_backoff_g1_2m5.npz` and `ntuple_td_6t_backoff_g1_2m5.json` manually from the **`v1.0.0`** [GitHub Releases](https://github.com/yehezkelab-lab/2048-ntuple-td/releases) page and place them inside `models/`.
 
-### Step 3: Watch the AI Play Live
-- **Option A — Instant GUI (`--mode tk`, zero extra dependencies):**
+### Step 3: Watch the AI Play Live (`--mode browser` Primary)
+- **Primary — Live Browser UI (`https://classic.play2048.co/`):**
+```powershell
+python -m src.live_ui_agent --mode browser --url https://classic.play2048.co/ --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth --delay 0.05
+```
+> Note: Passing `--url https://play2048.co/` also works—the agent detects the newer canvas layout automatically and redirects to the DOM-readable `https://classic.play2048.co/` board. Interactive browser runs keep the Game Over overlay open until you close the window (`--hold-on-game-over` is on by default; pass `--no-hold-on-game-over` or `--auto-close` to exit immediately).
+
+- **Alternative — Instant Local GUI (`--mode tk`, zero Playwright dependency):**
 ```powershell
 python -m src.live_ui_agent --mode tk --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth
 ```
 
-- **Option B — Original 1:1 2048 Browser UI (`--mode browser`):**
-```powershell
-pip install playwright
-python -m playwright install chromium
-python -m src.live_ui_agent --mode browser --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth --delay 0.02
-```
-
-- **Option C — Fast Headless Benchmark (`--mode fast`) & Tests:**
+- **Tests & Fast Headless Benchmark (`--mode fast`):**
 ```powershell
 python -m pytest -q
 python -m src.live_ui_agent --mode fast --games 50 --seed 450 --evaluator ntuple --ntuple-weights models\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth

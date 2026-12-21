@@ -1543,6 +1543,23 @@ def restart_browser_game(page: Any, target_url: str, delay_ms: int) -> None:
     page.evaluate("() => document.body.focus()")
 
 
+def hold_browser_on_game_over(page: Any, poll_ms: int = 250) -> None:
+    """Keep an interactive browser window open after Game Over until closed."""
+    if page.is_closed():
+        return
+    print(
+        "Game Over screen held open. Close the browser window (or press Ctrl+C) to exit."
+    )
+    try:
+        while not page.is_closed():
+            page.wait_for_timeout(poll_ms)
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        # Playwright raises TargetClosedError when the user closes the window.
+        pass
+
+
 def run_browser_ui_agent(
     *,
     model: Any | None = None,
@@ -1561,6 +1578,8 @@ def run_browser_ui_agent(
     ntuple_endgame_16384: bool = False,
     adaptive_depth: bool = False,
     headless: bool = False,
+    auto_close: bool = False,
+    hold_on_game_over: bool = True,
     max_steps: int | None = None,
     games: int = 1,
     bests_dir: Path = DEFAULT_BESTS_DIR,
@@ -1834,7 +1853,13 @@ def run_browser_ui_agent(
                 if not headless and not page.is_closed() and not stop_requested:
                     page.wait_for_timeout(800 if (games <= 0 or game_idx < games) else 1200)
 
-            browser.close()
+            if hold_on_game_over and not headless and not auto_close:
+                hold_browser_on_game_over(page)
+
+            try:
+                browser.close()
+            except Exception:
+                pass
     finally:
         if server is not None:
             server.shutdown()
@@ -2072,7 +2097,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--auto-close",
         action="store_true",
-        help="Close Tkinter window automatically when the game ends or --max-steps is reached.",
+        help="Close Tkinter or interactive browser window automatically when the game ends or --max-steps is reached.",
+    )
+    parser.add_argument(
+        "--hold-on-game-over",
+        dest="hold_on_game_over",
+        action="store_true",
+        default=True,
+        help="Keep interactive browser window open on the Game Over overlay until closed (default: enabled unless --headless or --auto-close).",
+    )
+    parser.add_argument(
+        "--no-hold-on-game-over",
+        dest="hold_on_game_over",
+        action="store_false",
+        help="Exit browser mode immediately after the final game instead of holding on the Game Over screen.",
     )
     parser.add_argument(
         "--bests-dir",
@@ -2219,6 +2257,8 @@ if __name__ == "__main__":
                 ntuple_endgame_16384=ntuple_endgame_16384,
                 adaptive_depth=adaptive_depth,
                 headless=args.headless,
+                auto_close=args.auto_close,
+                hold_on_game_over=args.hold_on_game_over,
                 max_steps=args.max_steps,
                 games=args.games,
                 bests_dir=args.bests_dir,

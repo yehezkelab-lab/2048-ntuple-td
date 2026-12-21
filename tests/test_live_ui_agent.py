@@ -13,6 +13,7 @@ from src.live_ui_agent import (
     LiveTk2048App,
     ModelReloader,
     format_duration,
+    hold_browser_on_game_over,
     load_best_record,
     parse_args,
     parse_score_text,
@@ -1694,3 +1695,155 @@ def test_browser_mode_missing_playwright_gives_clear_message(
     assert "pip install playwright" in msg
     assert "python -m playwright install chromium" in msg
     assert "--mode tk" in msg
+
+
+def test_hold_on_game_over_cli_and_helper(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(sys, "argv", ["src.live_ui_agent", "--mode", "browser"])
+    default_args = parse_args()
+    assert default_args.hold_on_game_over is True
+    assert default_args.auto_close is False
+
+    monkeypatch.setattr(
+        sys, "argv", ["src.live_ui_agent", "--mode", "browser", "--no-hold-on-game-over"]
+    )
+    assert parse_args().hold_on_game_over is False
+
+    monkeypatch.setattr(
+        sys, "argv", ["src.live_ui_agent", "--mode", "browser", "--hold-on-game-over"]
+    )
+    assert parse_args().hold_on_game_over is True
+
+    # Helper polls wait_for_timeout until page.is_closed() becomes True.
+    class _PollPage:
+        def __init__(self) -> None:
+            self.waits = 0
+
+        def is_closed(self) -> bool:
+            return self.waits >= 3
+
+        def wait_for_timeout(self, ms: int) -> None:
+            assert ms == 50
+            self.waits += 1
+
+    poll_page = _PollPage()
+    hold_browser_on_game_over(poll_page, poll_ms=50)
+    assert poll_page.waits == 3
+    assert "Game Over screen held open" in capsys.readouterr().out
+
+    # Helper exits gracefully if Playwright raises TargetClosed-like error on close.
+    class _ClosingErrorPage:
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            raise RuntimeError("Target page, context or browser has been closed")
+
+    hold_browser_on_game_over(_ClosingErrorPage(), poll_ms=10)
+
+
+def test_run_browser_ui_agent_hold_on_game_over_modes(monkeypatch, tmp_path: Path) -> None:
+    _require_playwright()
+    from src.ntuple_td import NTupleTDEvaluator
+
+    weights_path = tmp_path / "dummy_ntuple.npz"
+    NTupleTDEvaluator().save(weights_path)
+
+    board_state = [
+        [2, 4, 8, 16],
+        [32, 64, 128, 256],
+        [512, 1024, 2, 4],
+        [8, 16, 32, 64],
+    ]
+
+    class _FakePage:
+        def is_closed(self) -> bool:
+            return False
+
+        def goto(self, *_a, **_kw) -> None:
+            pass
+
+        def wait_for_timeout(self, *_a, **_kw) -> None:
+            pass
+
+        def evaluate(self, script: str, *_args):
+            if "document.querySelector('#game-board" in script:
+                return True
+            if "window.__agentControl" in script:
+                return {"delayMs": 0, "paused": False}
+            if "board" in script and "gameOver" in script:
+                return {
+                    "board": board_state,
+                    "score": 1234,
+                    "gameOver": True,
+                    "gameWon": False,
+                    "isLocalGame": True,
+                }
+            return None
+
+        def screenshot(self, path: str, **_kw) -> None:
+            from PIL import Image
+
+            Image.new("RGB", (16, 16), color=(250, 248, 239)).save(path)
+
+    class _FakeBrowser:
+        def __init__(self) -> None:
+            self.closed = False
+            self.page = _FakePage()
+
+        def new_page(self, **_kw):
+            return self.page
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakePW:
+        def __init__(self) -> None:
+            self.browser = _FakeBrowser()
+            self.chromium = type(
+                "_Chromium", (), {"launch": lambda _s, **_kw: self.browser}
+            )()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    hold_calls: list[object] = []
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: _FakePW())
+    monkeypatch.setattr(
+        "src.live_ui_agent.hold_browser_on_game_over",
+        lambda page, poll_ms=250: hold_calls.append(page),
+    )
+
+    # 1. Interactive run holds on Game Over by default.
+    run_browser_ui_agent(
+        url="https://classic.play2048.co/",
+        delay=0.0,
+        headless=False,
+        auto_close=False,
+        hold_on_game_over=True,
+        games=1,
+        evaluator="ntuple",
+        ntuple_weights_path=weights_path,
+        bests_dir=tmp_path / "bests_1",
+    )
+    assert len(hold_calls) == 1
+
+    # 2. --no-hold-on-game-over, --auto-close, and --headless skip holding.
+    for kw in (
+        {"headless": False, "auto_close": False, "hold_on_game_over": False},
+        {"headless": False, "auto_close": True, "hold_on_game_over": True},
+        {"headless": True, "auto_close": False, "hold_on_game_over": True},
+    ):
+        hold_calls.clear()
+        run_browser_ui_agent(
+            url="https://classic.play2048.co/",
+            delay=0.0,
+            games=1,
+            evaluator="ntuple",
+            ntuple_weights_path=weights_path,
+            bests_dir=tmp_path / f"bests_{len(kw)}_{kw['headless']}_{kw['auto_close']}",
+            **kw,
+        )
+        assert hold_calls == []
