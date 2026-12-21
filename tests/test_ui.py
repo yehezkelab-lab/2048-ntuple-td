@@ -1,8 +1,13 @@
 """Tests for the Gradio 2048 UI helpers and app assembly."""
 
-import gradio as gr
-import httpx
 import pytest
+
+gr = pytest.importorskip("gradio")
+httpx = pytest.importorskip("httpx")
+pytest.importorskip("fastapi")
+pytest.importorskip("torch")
+pytest.importorskip("gymnasium")
+pytest.importorskip("stable_baselines3")
 
 from app.ui import (
     PRESET_BOARDS,

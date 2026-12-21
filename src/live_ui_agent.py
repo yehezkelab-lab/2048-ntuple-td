@@ -30,14 +30,38 @@ from src.env_2048 import (
     ACTION_UP,
     Env2048,
 )
-from src.env_gym_2048 import Gym2048Env
+try:
+    from src.env_gym_2048 import Gym2048Env
+except ImportError as exc:
+    Gym2048Env = None  # type: ignore[assignment]
+    _GYM_IMPORT_ERROR: ImportError | None = exc
+else:
+    _GYM_IMPORT_ERROR = None
+
 from src.ntuple_td import DEFAULT_NTUPLE_WEIGHTS_PATH, NTupleTDEvaluator
-from src.predict import (
-    DEFAULT_MODEL_PATH,
-    load_model,
-    select_lookahead_action,
-    select_valid_action,
-)
+
+try:
+    from src.predict import (
+        DEFAULT_MODEL_PATH,
+        load_model,
+        select_lookahead_action,
+        select_valid_action,
+    )
+except ImportError as exc:
+    DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "ppo_2048.zip"
+    _PREDICT_IMPORT_ERROR: ImportError | None = exc
+
+    def _missing_ppo_deps(*_args: Any, **_kwargs: Any) -> Any:
+        raise ImportError(
+            "PPO/hybrid evaluator requires optional dependencies (gymnasium, torch, stable-baselines3). "
+            "Install them or run with --evaluator ntuple."
+        ) from _PREDICT_IMPORT_ERROR
+
+    load_model = _missing_ppo_deps  # type: ignore[assignment]
+    select_lookahead_action = _missing_ppo_deps  # type: ignore[assignment]
+    select_valid_action = _missing_ppo_deps  # type: ignore[assignment]
+else:
+    _PREDICT_IMPORT_ERROR = None
 
 ACTION_NAMES = {
     ACTION_UP: "UP",
@@ -803,6 +827,12 @@ def choose_best_valid_action(
             diagnostics_out["effective_depth"] = eff_depth
             diagnostics_out["search_boost_8192"] = False
         return action if action >= 0 else None
+
+    if Gym2048Env is None:
+        raise ImportError(
+            "PPO/hybrid evaluator requires optional dependencies (gymnasium, torch, stable-baselines3). "
+            "Install them or run with --evaluator ntuple."
+        ) from _GYM_IMPORT_ERROR
 
     obs = Gym2048Env._encode_observation(board, valid_actions)
     valid_mask = np.zeros(4, dtype=bool)
@@ -1579,7 +1609,13 @@ def run_browser_ui_agent(
                 if page.is_closed():
                     break
 
-                active_model, reloaded = active_reloader.get_model()
+                if active_eval == "ntuple" and active_ntuple is not None and model is None:
+                    try:
+                        active_model, reloaded = active_reloader.get_model()
+                    except (FileNotFoundError, ImportError):
+                        active_model, reloaded = None, False
+                else:
+                    active_model, reloaded = active_reloader.get_model()
                 if reloaded and active_reloader.loaded_path is not None:
                     print(
                         f"Loaded checkpoint for game {game_idx}: {active_reloader.loaded_path}"
@@ -1824,7 +1860,13 @@ def run_fast_local_games(
 
     while games <= 0 or game_idx < games:
         game_idx += 1
-        active_model, reloaded = active_reloader.get_model()
+        if active_eval == "ntuple" and active_ntuple is not None and model is None:
+            try:
+                active_model, reloaded = active_reloader.get_model()
+            except (FileNotFoundError, ImportError):
+                active_model, reloaded = None, False
+        else:
+            active_model, reloaded = active_reloader.get_model()
         if reloaded and active_reloader.loaded_path is not None:
             print(
                 f"Loaded checkpoint for game {game_idx}: {active_reloader.loaded_path}"

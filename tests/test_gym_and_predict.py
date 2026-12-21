@@ -1,6 +1,12 @@
 """Tests for Gym2048Env reward shaping and valid-action prediction helper."""
 
 import numpy as np
+import pytest
+
+pytest.importorskip("torch")
+pytest.importorskip("gymnasium")
+pytest.importorskip("stable_baselines3")
+
 from gymnasium.utils.env_checker import check_env
 from stable_baselines3 import PPO
 

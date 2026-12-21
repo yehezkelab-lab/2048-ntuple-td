@@ -8,10 +8,8 @@ import sys
 
 import numpy as np
 import pytest
-from stable_baselines3 import PPO
 
 from src.env_2048 import ACTION_LEFT, ACTION_RIGHT, ACTION_UP, Env2048
-from src.env_gym_2048 import Gym2048Env
 from src.live_ui_agent import (
     choose_best_valid_action,
     parse_args,
@@ -19,7 +17,16 @@ from src.live_ui_agent import (
     run_fast_local_games,
 )
 from src.ntuple_td import NTupleTDEvaluator, board_to_exponents_bitboard, train_ntuple_td
-from src.predict import evaluate_lookahead_branches, select_lookahead_action
+
+
+def _require_ppo_and_predict():
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    sb3 = pytest.importorskip("stable_baselines3")
+    from src.env_gym_2048 import Gym2048Env
+    from src.predict import evaluate_lookahead_branches, select_lookahead_action
+
+    return Gym2048Env, sb3.PPO, evaluate_lookahead_branches, select_lookahead_action
 
 
 def _all_8_symmetries(board: np.ndarray) -> list[np.ndarray]:
@@ -151,6 +158,7 @@ def test_ntuple_predict_and_live_ui_cli_wiring_with_fallback(
     ev.update_afterstate(after_right, target=5000.0, lr=1.0)
     ev.save(weights_path)
 
+    Gym2048Env, PPO, evaluate_lookahead_branches, select_lookahead_action = _require_ppo_and_predict()
     env = Gym2048Env(seed=0)
     model = PPO("MlpPolicy", env, verbose=0)
     env.env.board = board.copy()
@@ -292,6 +300,7 @@ def test_ntuple_corner_shaping_and_lookahead_corner_stability(monkeypatch) -> No
     assert res["corner_rate"] >= 45.0
 
     # 2. Lookahead in ntuple mode protects 4-corner anchoring even if inner-cell weights are noisy.
+    Gym2048Env, PPO, evaluate_lookahead_branches, _ = _require_ppo_and_predict()
     from src.env_2048 import ACTION_DOWN
 
     ev = NTupleTDEvaluator()
@@ -310,6 +319,7 @@ def test_ntuple_corner_shaping_and_lookahead_corner_stability(monkeypatch) -> No
     ev.update_afterstate(after_down, target=820.0, lr=1.0)
     ev.update_afterstate(after_left, target=800.0, lr=1.0)
 
+    Gym2048Env, PPO, evaluate_lookahead_branches, select_lookahead_action = _require_ppo_and_predict()
     env = Gym2048Env(seed=0)
     model = PPO("MlpPolicy", env, verbose=0)
     env.env.board = board.copy()

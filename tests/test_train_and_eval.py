@@ -4,6 +4,12 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+
+pytest.importorskip("torch")
+pytest.importorskip("gymnasium")
+pytest.importorskip("stable_baselines3")
+
 from src import evaluate, run_training_and_browser, train as train_mod
 
 

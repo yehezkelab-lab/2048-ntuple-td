@@ -1,7 +1,14 @@
 """Tests for the FastAPI 2048 PPO inference service."""
 
-from fastapi.testclient import TestClient
 import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+pytest.importorskip("torch")
+pytest.importorskip("gymnasium")
+pytest.importorskip("stable_baselines3")
+
+from fastapi.testclient import TestClient
 
 from app.api import ACTION_NAMES, app
 

@@ -6,10 +6,8 @@ import sys
 
 import numpy as np
 import pytest
-from stable_baselines3 import PPO
 
 from src.env_2048 import ACTION_DOWN, ACTION_LEFT, ACTION_RIGHT, ACTION_UP, Env2048
-from src.env_gym_2048 import Gym2048Env
 from src.live_ui_agent import (
     BEST_RECORD_FILENAME,
     LiveTk2048App,
@@ -45,6 +43,15 @@ def _launch_headless_browser_or_skip(pw):
         except Exception:
             continue
     pytest.skip("Playwright browser binary (Chrome/Edge/Chromium) is not installed.")
+
+
+def _require_ppo_deps():
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    sb3 = pytest.importorskip("stable_baselines3")
+    from src.env_gym_2048 import Gym2048Env
+
+    return Gym2048Env, sb3.PPO
 
 
 def test_parse_score_text_and_fallback() -> None:
@@ -162,6 +169,7 @@ def test_cli_parse_args_and_fast_local_mode(monkeypatch, tmp_path: Path) -> None
     assert args.lookahead_depth == 2
     assert args.bests_dir == tmp_path
 
+    Gym2048Env, PPO = _require_ppo_deps()
     env = Gym2048Env(seed=0)
     model = PPO("MlpPolicy", env, verbose=0)
     bests_dir = tmp_path / "bests_fast"
@@ -396,6 +404,7 @@ def test_browser_multi_game_restart_and_best_records(monkeypatch, tmp_path: Path
 
 
 def test_run_training_and_browser_cli_and_orchestration(monkeypatch, tmp_path: Path) -> None:
+    _require_ppo_deps()
     from src import run_training_and_browser
 
     monkeypatch.setattr(
@@ -575,6 +584,7 @@ def test_browser_auto_dismisses_keep_going_past_2048(monkeypatch, tmp_path: Path
 
 
 def test_cli_horizon_and_rollouts_aliases(monkeypatch) -> None:
+    _require_ppo_deps()
     from src import evaluate
 
     monkeypatch.setattr(
@@ -629,6 +639,7 @@ def test_format_duration_formatting() -> None:
 def test_per_round_elapsed_time_logging_fast_tk_and_browser(
     monkeypatch, capsys, tmp_path: Path
 ) -> None:
+    Gym2048Env, PPO = _require_ppo_deps()
     env = Gym2048Env(seed=0)
     model = PPO("MlpPolicy", env, verbose=0)
 
@@ -746,6 +757,7 @@ def test_per_round_elapsed_time_logging_fast_tk_and_browser(
 def test_live_ui_defaults_to_best_checkpoint_respects_model_flag_and_logs(
     monkeypatch, capsys, tmp_path: Path
 ) -> None:
+    Gym2048Env, PPO = _require_ppo_deps()
     env = Gym2048Env(seed=0)
     real_model = PPO("MlpPolicy", env, verbose=0)
 
@@ -897,6 +909,7 @@ def test_live_ui_defaults_to_best_checkpoint_respects_model_flag_and_logs(
 def test_fast_mode_end_of_game_diagnostics_and_ppo_endgame_scale_cli(
     monkeypatch, capsys, tmp_path: Path
 ) -> None:
+    Gym2048Env, PPO = _require_ppo_deps()
     env = Gym2048Env(seed=0)
     model = PPO("MlpPolicy", env, verbose=0)
 
