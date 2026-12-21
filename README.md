@@ -10,6 +10,29 @@ A complete 4×4 **2048** engine, 64-bit bitboard simulator, **C-accelerated 6-tu
 
 ![2048 Best Run Showcase — Score 366,280 (16384 + 8192 + 4096)](screenshots/github_best_showcase.png)
 
+## Benchmarks
+
+Measured via [scripts/benchmark_ntuple.py](scripts/benchmark_ntuple.py) (`20` local headless games, `seed=100`, C backend enabled, runtime `30m 51.1s`) using `models\ntuple_td_6t_backoff_g1_2m5.npz` with `--evaluator ntuple --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth` (saved to [bests/benchmark_summary.json](bests/benchmark_summary.json)):
+
+| Metric | Result (`N = 20`) |
+| --- | --- |
+| Average Score | **143,491.8** |
+| Median Score | **167,330.0** |
+| Max Score | **177,324** (min: `71,076`) |
+| Throughput | **65.36 moves/s** (`120,984` moves) |
+| Reach Rate `>= 2048` | **100.0%** (`20/20`) |
+| Reach Rate `>= 4096` | **100.0%** (`20/20`) |
+| Reach Rate `>= 8192` | **75.0%** (`15/20`) |
+| Reach Rate `>= 16384` | **0.0%** (`0/20` in this 20-game seed window; `16384+8192+4096` peak observed in longer `--mode fast` runs) |
+| Reach Rate `>= 32768` | **0.0%** (`0/20`) |
+
+Reproduce cleanly anytime:
+```powershell
+python scripts\benchmark_ntuple.py --games 20 --seed 100
+```
+
+> **Local Benchmark vs. Live Browser UI:** The table above measures pure engine + C Expectimax search throughput locally (`--mode fast`, zero UI rendering delay). Live browser mode (`--mode browser --url https://classic.play2048.co/`) plays the exact same algorithm over real keyboard events in Chromium with additional DOM polling, animation frame synchronization, and `--delay` pacing.
+
 ## Weights & Quickstart
 
 Go from zero to watching the AI play live in 3 steps:
@@ -60,11 +83,14 @@ python -m src.live_ui_agent --mode fast --games 50 --seed 450 --evaluator ntuple
 │   ├── ui.py                         # Gradio interactive UI
 │   └── static/game.html              # Authentic playable HTML5 2048 page
 ├── bests/
-│   └── best_score.json               # Persistent best-run metadata (+ board state)
+│   ├── best_score.json               # Persistent best-run metadata (+ board state)
+│   └── benchmark_summary.json        # Saved reach-rate benchmark JSON summary
 ├── screenshots/
 │   └── github_best_showcase.png      # 2x Retina showcase rendered via original 2048 CSS
 ├── scripts/
-│   └── build_c_ntuple.ps1            # Builds src/c_ntuple_td.dll using MSVC x64
+│   ├── build_c_ntuple.ps1            # Builds src/c_ntuple_td.dll using MSVC x64
+│   ├── setup_weights.ps1             # Downloads v1.0.0 weights into models/
+│   └── benchmark_ntuple.py           # Measures 2048..32768 reach rates & throughput
 ├── src/
 │   ├── env_2048.py                   # Authentic 4x4 2048 rules (single-merge, spawn only on change)
 │   ├── fast_2048.py                  # 64-bit bitboard + LUT moves & heuristics

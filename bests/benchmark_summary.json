@@ -1,0 +1,45 @@
+{
+  "updated_at": "2026-12-21T23:58:28",
+  "weights": "C:\\Users\\1chiz\\OneDrive\\Desktop\\my_project\\2048\\models\\ntuple_td_6t_backoff_g1_2m5.npz",
+  "c_backend": true,
+  "lookahead_depth": 4,
+  "ntuple_endgame_16384": true,
+  "adaptive_depth": true,
+  "seed": 100,
+  "flags": "--evaluator ntuple --ntuple-weights C:\\Users\\1chiz\\OneDrive\\Desktop\\my_project\\2048\\models\\ntuple_td_6t_backoff_g1_2m5.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth",
+  "games": 20,
+  "avg_score": 143491.8,
+  "median_score": 167330.0,
+  "min_score": 71076,
+  "max_score": 177324,
+  "total_steps": 120984,
+  "wall_elapsed_s": 1851.11,
+  "wall_elapsed_formatted": "30m 51.1s",
+  "moves_per_sec": 65.36,
+  "reach_rates": {
+    "2048": {
+      "count": 20,
+      "pct": 100.0
+    },
+    "4096": {
+      "count": 20,
+      "pct": 100.0
+    },
+    "8192": {
+      "count": 15,
+      "pct": 75.0
+    },
+    "16384": {
+      "count": 0,
+      "pct": 0.0
+    },
+    "32768": {
+      "count": 0,
+      "pct": 0.0
+    }
+  },
+  "max_tile_distribution": {
+    "4096": 5,
+    "8192": 15
+  }
+}

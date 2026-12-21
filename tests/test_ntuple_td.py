@@ -876,3 +876,54 @@ def test_ntuple_endgame_16384_cli_and_latency_on_8192_4096(monkeypatch) -> None:
         ntuple_endgame_16384=True,
     )
     assert routed == act
+
+
+def test_benchmark_ntuple_summarize_and_run_smoke(tmp_path: Path) -> None:
+    from scripts.benchmark_ntuple import run_benchmark, summarize_benchmark_results
+
+    weights_path = tmp_path / "bench_ntuple.npz"
+    NTupleTDEvaluator().save(weights_path)
+    out_json = tmp_path / "benchmark_summary.json"
+
+    # 1. Exact reach-rate calculation across 2048..32768.
+    sample_summary = summarize_benchmark_results(
+        [
+            {"score": 10000, "max_tile": 2048, "steps": 500},
+            {"score": 30000, "max_tile": 4096, "steps": 1500},
+            {"score": 170000, "max_tile": 8192, "steps": 7000},
+            {"score": 360000, "max_tile": 16384, "steps": 13000},
+        ],
+        wall_elapsed_s=20.0,
+        weights_path=weights_path,
+        lookahead_depth=4,
+        ntuple_endgame_16384=True,
+        adaptive_depth=True,
+        seed=100,
+    )
+    assert sample_summary["games"] == 4
+    assert sample_summary["avg_score"] == 142500.0
+    assert sample_summary["median_score"] == 100000.0
+    assert sample_summary["max_score"] == 360000
+    assert sample_summary["moves_per_sec"] == 1100.0
+    assert sample_summary["reach_rates"]["2048"] == {"count": 4, "pct": 100.0}
+    assert sample_summary["reach_rates"]["4096"] == {"count": 3, "pct": 75.0}
+    assert sample_summary["reach_rates"]["8192"] == {"count": 2, "pct": 50.0}
+    assert sample_summary["reach_rates"]["16384"] == {"count": 1, "pct": 25.0}
+    assert sample_summary["reach_rates"]["32768"] == {"count": 0, "pct": 0.0}
+
+    # 2. Smoke run writes benchmark_summary.json end-to-end without touching bests/.
+    smoke = run_benchmark(
+        games=2,
+        seed=7,
+        ntuple_weights=weights_path,
+        lookahead_depth=1,
+        ntuple_endgame_16384=True,
+        adaptive_depth=True,
+        output_path=out_json,
+        max_steps=3,
+    )
+    assert out_json.exists()
+    loaded = json.loads(out_json.read_text(encoding="utf-8"))
+    assert loaded["games"] == 2
+    assert loaded["total_steps"] == smoke["total_steps"]
+    assert set(loaded["reach_rates"]) == {"2048", "4096", "8192", "16384", "32768"}
