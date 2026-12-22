@@ -996,6 +996,37 @@ def train_ntuple_td(
 
     active.metadata["gamma"] = float(gamma)
     active.metadata["corner_shaping"] = float(corner_shaping)
+    active.metadata["lr"] = float(lr_start)
+    active.metadata["lr_end"] = float(lr_final)
+    active.metadata["lam"] = float(lam)
+    active.metadata["epsilon_start"] = float(epsilon_start)
+    active.metadata["epsilon_end"] = float(epsilon_end)
+    active.metadata["seed"] = int(seed)
+    raw_history = active.metadata.get("training_history")
+    history: list[dict[str, Any]] = (
+        list(raw_history) if isinstance(raw_history, list) else []
+    )
+    history.append(
+        {
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "episodes_added": len(scores),
+            "episodes_total": int(active.metadata.get("episodes_trained", 0)),
+            "total_steps": int(active.metadata.get("total_steps", 0)),
+            "lr": float(lr_start),
+            "lr_end": float(lr_final),
+            "lam": float(lam),
+            "epsilon_start": float(epsilon_start),
+            "epsilon_end": float(epsilon_end),
+            "gamma": float(gamma),
+            "corner_shaping": float(corner_shaping),
+            "seed": int(seed),
+            "mean_score": float(np.mean(scores)),
+            "max_score": int(np.max(scores)),
+            "best_max_tile": int(np.max(max_tiles)),
+            "mean_steps": float(np.mean(step_counts)),
+        }
+    )
+    active.metadata["training_history"] = history
     if save_path is not None:
         saved = active.save(save_path)
         if verbose:
