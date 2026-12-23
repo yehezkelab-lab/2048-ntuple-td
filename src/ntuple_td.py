@@ -246,6 +246,8 @@ class NTupleTDEvaluator:
         weights: Sequence[np.ndarray] | None = None,
         metadata: dict[str, Any] | None = None,
         use_c: bool = True,
+        endgame_evaluator: "NTupleTDEvaluator | None" = None,
+        endgame_min_tile: int | None = None,
     ) -> None:
         if tuples is not None:
             raw_tuples = tuples
@@ -324,6 +326,17 @@ class NTupleTDEvaluator:
         self.metadata.setdefault("best_score", 0)
         self.metadata.setdefault("max_tile", 0)
 
+        self._endgame_evaluator: NTupleTDEvaluator | None = endgame_evaluator
+        eff_endgame_tile = endgame_min_tile
+        if eff_endgame_tile is None and self.metadata.get("endgame_min_tile") is not None:
+            eff_endgame_tile = int(self.metadata["endgame_min_tile"])
+        if eff_endgame_tile is not None and int(eff_endgame_tile) > 0:
+            self._endgame_min_exp = min(15, int(eff_endgame_tile).bit_length() - 1)
+        elif self._endgame_evaluator is not None:
+            self._endgame_min_exp = 13
+        else:
+            self._endgame_min_exp = 0
+
     @property
     def memory_bytes(self) -> int:
         """Total RAM in bytes occupied by all N-tuple weight tables."""
@@ -376,8 +389,29 @@ class NTupleTDEvaluator:
             return coarse + fine
         return self._eval_range_py(bb, 0, len(self.tuples))
 
+    @property
+    def has_endgame_stage(self) -> bool:
+        """Return True when a linked endgame evaluator is attached."""
+        return self._endgame_evaluator is not None
+
+    @property
+    def endgame_evaluator(self) -> "NTupleTDEvaluator | None":
+        """Linked evaluator used once board max tile meets endgame_min_tile."""
+        return self._endgame_evaluator
+
+    def _resolve_active_evaluator(self, bb: int) -> "NTupleTDEvaluator":
+        if (
+            self._endgame_evaluator is not None
+            and _max_exp_from_bitboard(bb) >= self._endgame_min_exp
+        ):
+            return self._endgame_evaluator
+        return self
+
     def evaluate_afterstate_bitboard(self, bb: int) -> float:
         """Evaluate an afterstate bitboard using exact 8-fold dihedral symmetry averaging."""
+        target_ev = self._resolve_active_evaluator(bb)
+        if target_ev is not self:
+            return target_ev.evaluate_afterstate_bitboard(bb)
         if self.using_c_backend and _C_LIB is not None:
             return float(
                 _C_LIB.eval_afterstate_c(
@@ -418,6 +452,18 @@ class NTupleTDEvaluator:
         endgame_16384: bool = False,
     ) -> tuple[int, float]:
         """Select best valid move via C afterstate Expectimax (depth 1..6) with Python fallback."""
+        target_ev = self._resolve_active_evaluator(bb)
+        if target_ev is not self:
+            return target_ev.select_best_move_bitboard(
+                bb,
+                depth=depth,
+                discount=discount,
+                excluded_actions=excluded_actions,
+                deshape=deshape,
+                corner_shaping=corner_shaping,
+                endgame_depth5=endgame_depth5,
+                endgame_16384=endgame_16384,
+            )
         excluded_mask = 0
         if excluded_actions:
             for act in excluded_actions:
@@ -653,6 +699,7 @@ class NTupleTDEvaluator:
         *,
         use_c: bool = True,
         expected_layout: str | None = None,
+        _load_endgame: bool = True,
     ) -> "NTupleTDEvaluator":
         """Load N-tuple weight tables (.npz) and companion metadata (.json)."""
         npz_path = Path(path)
@@ -698,6 +745,26 @@ class NTupleTDEvaluator:
                 )
             weights = [archive[k] for k in expected_keys]
 
+        endgame_eval: NTupleTDEvaluator | None = None
+        endgame_min_tile_meta: int | None = None
+        if metadata.get("endgame_min_tile") is not None:
+            endgame_min_tile_meta = int(metadata["endgame_min_tile"])
+        if _load_endgame and metadata.get("endgame_weights"):
+            raw_ew = Path(str(metadata["endgame_weights"]))
+            if raw_ew.is_absolute():
+                resolved_ew = raw_ew
+            elif (npz_path.parent / raw_ew).exists():
+                resolved_ew = npz_path.parent / raw_ew
+            elif (PROJECT_ROOT / raw_ew).exists():
+                resolved_ew = PROJECT_ROOT / raw_ew
+            else:
+                resolved_ew = npz_path.parent / raw_ew
+            endgame_eval = cls.load(
+                resolved_ew,
+                use_c=use_c,
+                _load_endgame=False,
+            )
+
         loaded = cls(
             tuples=resolved_tuples,
             max_exp=max_exp,
@@ -705,6 +772,8 @@ class NTupleTDEvaluator:
             weights=weights,
             metadata=metadata,
             use_c=use_c,
+            endgame_evaluator=endgame_eval,
+            endgame_min_tile=endgame_min_tile_meta,
         )
         if expected_layout is not None and loaded.layout_name != expected_layout:
             raise ValueError(
@@ -736,7 +805,7 @@ def _bitboard_any_corner_potential(bb: int, corner_shaping: float) -> tuple[int,
     return max_exp, in_corner, phi
 
 
-def _max_tile_from_bitboard(bb: int) -> int:
+def _max_exp_from_bitboard(bb: int) -> int:
     max_exp = 0
     tmp = bb
     for _ in range(16):
@@ -744,6 +813,11 @@ def _max_tile_from_bitboard(bb: int) -> int:
         if exp > max_exp:
             max_exp = exp
         tmp >>= 4
+    return max_exp
+
+
+def _max_tile_from_bitboard(bb: int) -> int:
+    max_exp = _max_exp_from_bitboard(bb)
     return (1 << max_exp) if max_exp > 0 else 0
 
 
@@ -778,6 +852,7 @@ def train_ntuple_td(
     verbose: bool = True,
     use_c: bool = True,
     chunk_size: int | None = None,
+    initial_states: Path | Sequence[int] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Train an NTupleTDEvaluator via fast C DLL (or pure-Python fallback) self-play."""
     effective_resume = resume_path if resume_path is not None else resume_from
@@ -813,7 +888,20 @@ def train_ntuple_td(
     lr_schedule: list[float] = []
     corner_hits = 0
 
-    if use_c and active.using_c_backend and _C_LIB is not None:
+    initial_pool: np.ndarray | None = None
+    initial_states_label: str | None = None
+    if initial_states is not None:
+        if isinstance(initial_states, (str, Path)):
+            init_path = Path(initial_states)
+            initial_states_label = str(init_path)
+            loaded_states = np.load(init_path, allow_pickle=False)
+        else:
+            loaded_states = np.asarray(initial_states, dtype=np.uint64)
+        initial_pool = np.asarray(loaded_states, dtype=np.uint64).ravel()
+        if initial_pool.size == 0:
+            raise ValueError("initial_states must contain at least one bitboard.")
+
+    if initial_pool is None and use_c and active.using_c_backend and _C_LIB is not None:
         if chunk_size is not None:
             eff_chunk_size = max(1, min(total_eps, int(chunk_size)))
         elif total_eps >= 10_000:
@@ -907,8 +995,16 @@ def train_ntuple_td(
                 )
     else:
         rng = np.random.default_rng(seed)
+        log_interval = (
+            max(1000, total_eps // 20)
+            if total_eps >= 1000
+            else max(1, min(25, total_eps // 4 or 1))
+        )
         for ep in range(total_eps):
-            bb = _random_initial_bitboard(rng)
+            if initial_pool is not None:
+                bb = int(initial_pool[int(rng.integers(0, int(initial_pool.size)))])
+            else:
+                bb = _random_initial_bitboard(rng)
             ep_score = 0
             ep_steps = 0
             afterstate_bbs: list[int] = []
@@ -986,9 +1082,9 @@ def train_ntuple_td(
             if ep_max_tile > int(active.metadata.get("max_tile", 0)):
                 active.metadata["max_tile"] = ep_max_tile
 
-            if verbose and ((ep + 1) % max(1, min(25, episodes // 4 or 1)) == 0 or ep + 1 == episodes):
+            if verbose and ((ep + 1) % log_interval == 0 or ep + 1 == total_eps):
                 print(
-                    f"N-Tuple TD episode {ep + 1}/{episodes} -> "
+                    f"N-Tuple TD episode {ep + 1}/{total_eps} -> "
                     f"Score: {ep_score} | Max Tile: {ep_max_tile} | "
                     f"lr={ep_lr:.4f} | "
                     f"Avg Score: {float(np.mean(scores)):.1f}"
@@ -1006,6 +1102,10 @@ def train_ntuple_td(
     history: list[dict[str, Any]] = (
         list(raw_history) if isinstance(raw_history, list) else []
     )
+    if initial_states_label is not None:
+        active.metadata["initial_states"] = initial_states_label
+    if initial_pool is not None:
+        active.metadata["initial_states_count"] = int(initial_pool.size)
     history.append(
         {
             "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -1099,6 +1199,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable native C DLL backend and force pure-Python fallback.",
     )
+    parser.add_argument(
+        "--initial-states",
+        type=Path,
+        default=None,
+        help="Optional .npy file of uint64 bitboards to sample episode starting states from.",
+    )
     return parser.parse_args()
 
 
@@ -1125,4 +1231,5 @@ if __name__ == "__main__":
         fresh=args.fresh,
         layout=resolved_layout,
         use_c=not args.no_c,
+        initial_states=args.initial_states,
     )

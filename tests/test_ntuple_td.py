@@ -927,3 +927,92 @@ def test_benchmark_ntuple_summarize_and_run_smoke(tmp_path: Path) -> None:
     assert loaded["games"] == 2
     assert loaded["total_steps"] == smoke["total_steps"]
     assert set(loaded["reach_rates"]) == {"2048", "4096", "8192", "16384", "32768"}
+
+
+def test_linked_endgame_metadata_routing_and_roundtrip(tmp_path: Path) -> None:
+    base_path = tmp_path / "base.npz"
+    endgame_path = tmp_path / "endgame_8k.npz"
+
+    # Single-stage checkpoint remains backward compatible with no linked endgame stage.
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    assert base.has_endgame_stage is False
+    base.save(base_path)
+    single_loaded = NTupleTDEvaluator.load(base_path)
+    assert single_loaded.has_endgame_stage is False
+    assert single_loaded.endgame_evaluator is None
+
+    # Prepare distinct values on <8192 vs >=8192 boards between base and endgame stages.
+    board_4096 = np.array(
+        [[4096, 512, 128, 32], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    board_8192 = np.array(
+        [[8192, 4096, 512, 128], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    bb_4096 = board_to_exponents_bitboard(board_4096)
+    bb_8192 = board_to_exponents_bitboard(board_8192)
+
+    base.update_afterstate_bitboard(bb_4096, target=12000.0, lr=1.0)
+    base.update_afterstate_bitboard(bb_8192, target=5000.0, lr=1.0)
+
+    endgame = NTupleTDEvaluator(layout="compact", use_c=True)
+    endgame.update_afterstate_bitboard(bb_8192, target=90000.0, lr=1.0)
+    endgame.save(endgame_path)
+
+    base.metadata["endgame_weights"] = endgame_path.name
+    base.metadata["endgame_min_tile"] = 8192
+    base.save(base_path)
+
+    linked = NTupleTDEvaluator.load(base_path)
+    assert linked.has_endgame_stage is True
+    assert linked.endgame_evaluator is not None
+    assert linked.metadata["endgame_weights"] == endgame_path.name
+    assert linked.metadata["endgame_min_tile"] == 8192
+
+    # <8192 routes to base; >=8192 routes to linked endgame evaluator.
+    assert linked.evaluate_afterstate_bitboard(bb_4096) == pytest.approx(
+        base.evaluate_afterstate_bitboard(bb_4096)
+    )
+    assert linked.evaluate_afterstate_bitboard(bb_8192) == pytest.approx(
+        endgame.evaluate_afterstate_bitboard(bb_8192)
+    )
+
+    # Routing also applies to Expectimax move selection at >= 8192.
+    act_linked, val_linked = linked.select_best_move_bitboard(bb_8192, depth=2, deshape=False)
+    act_end, val_end = endgame.select_best_move_bitboard(bb_8192, depth=2, deshape=False)
+    assert act_linked == act_end
+    assert val_linked == pytest.approx(val_end)
+
+
+def test_train_ntuple_td_with_initial_states_npy(tmp_path: Path) -> None:
+    board_8k4k = np.array(
+        [[8192, 4096, 512, 128], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    init_path = tmp_path / "endgame_states.npy"
+    np.save(init_path, np.array([board_to_exponents_bitboard(board_8k4k)], dtype=np.uint64))
+
+    ckpt = tmp_path / "ft_ckpt.npz"
+    summary = train_ntuple_td(
+        episodes=5,
+        max_steps=10,
+        lr=0.001,
+        lr_end=0.0005,
+        gamma=1.0,
+        lam=0.0,
+        epsilon_start=0.001,
+        epsilon_end=0.0,
+        corner_shaping=0.0,
+        seed=11,
+        layout="compact",
+        save_path=ckpt,
+        initial_states=init_path,
+        verbose=False,
+    )
+    assert summary["episodes"] == 5
+    assert summary["best_max_tile"] >= 8192
+    meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["initial_states"] == str(init_path)
+    assert meta["initial_states_count"] == 1
+    assert meta["training_history"][-1]["episodes_added"] == 5
