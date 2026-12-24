@@ -248,6 +248,7 @@ class NTupleTDEvaluator:
         use_c: bool = True,
         endgame_evaluator: "NTupleTDEvaluator | None" = None,
         endgame_min_tile: int | None = None,
+        stage_evaluators: Sequence[tuple[int, "NTupleTDEvaluator"]] | None = None,
     ) -> None:
         if tuples is not None:
             raw_tuples = tuples
@@ -326,16 +327,28 @@ class NTupleTDEvaluator:
         self.metadata.setdefault("best_score", 0)
         self.metadata.setdefault("max_tile", 0)
 
-        self._endgame_evaluator: NTupleTDEvaluator | None = endgame_evaluator
-        eff_endgame_tile = endgame_min_tile
-        if eff_endgame_tile is None and self.metadata.get("endgame_min_tile") is not None:
-            eff_endgame_tile = int(self.metadata["endgame_min_tile"])
-        if eff_endgame_tile is not None and int(eff_endgame_tile) > 0:
-            self._endgame_min_exp = min(15, int(eff_endgame_tile).bit_length() - 1)
-        elif self._endgame_evaluator is not None:
-            self._endgame_min_exp = 13
-        else:
-            self._endgame_min_exp = 0
+        self._stages: list[tuple[int, NTupleTDEvaluator]] = []
+        if stage_evaluators is not None:
+            for min_tile, stage_ev in stage_evaluators:
+                tile_val = int(min_tile)
+                if tile_val > 0:
+                    self._stages.append((min(15, tile_val.bit_length() - 1), stage_ev))
+            self._stages.sort(key=lambda item: item[0], reverse=True)
+        elif endgame_evaluator is not None:
+            eff_endgame_tile = endgame_min_tile
+            if eff_endgame_tile is None and self.metadata.get("endgame_min_tile") is not None:
+                eff_endgame_tile = int(self.metadata["endgame_min_tile"])
+            min_exp = (
+                min(15, int(eff_endgame_tile).bit_length() - 1)
+                if eff_endgame_tile is not None and int(eff_endgame_tile) > 0
+                else 13
+            )
+            self._stages.append((min_exp, endgame_evaluator))
+
+        self._endgame_evaluator: NTupleTDEvaluator | None = (
+            self._stages[0][1] if self._stages else None
+        )
+        self._endgame_min_exp: int = self._stages[0][0] if self._stages else 0
 
     @property
     def memory_bytes(self) -> int:
@@ -391,20 +404,26 @@ class NTupleTDEvaluator:
 
     @property
     def has_endgame_stage(self) -> bool:
-        """Return True when a linked endgame evaluator is attached."""
-        return self._endgame_evaluator is not None
+        """Return True when one or more linked stage evaluators are attached."""
+        return bool(self._stages)
 
     @property
     def endgame_evaluator(self) -> "NTupleTDEvaluator | None":
-        """Linked evaluator used once board max tile meets endgame_min_tile."""
-        return self._endgame_evaluator
+        """Highest-threshold linked evaluator (or None for single-stage checkpoints)."""
+        return self._stages[0][1] if self._stages else None
+
+    @property
+    def stage_evaluators(self) -> tuple[tuple[int, "NTupleTDEvaluator"], ...]:
+        """Tuple of (min_tile, evaluator) sorted from highest tile threshold to lowest."""
+        return tuple((1 << min_exp, ev) for min_exp, ev in self._stages)
 
     def _resolve_active_evaluator(self, bb: int) -> "NTupleTDEvaluator":
-        if (
-            self._endgame_evaluator is not None
-            and _max_exp_from_bitboard(bb) >= self._endgame_min_exp
-        ):
-            return self._endgame_evaluator
+        if not self._stages:
+            return self
+        max_exp = _max_exp_from_bitboard(bb)
+        for min_exp, stage_ev in self._stages:
+            if max_exp >= min_exp:
+                return stage_ev
         return self
 
     def evaluate_afterstate_bitboard(self, bb: int) -> float:
@@ -745,25 +764,38 @@ class NTupleTDEvaluator:
                 )
             weights = [archive[k] for k in expected_keys]
 
-        endgame_eval: NTupleTDEvaluator | None = None
-        endgame_min_tile_meta: int | None = None
-        if metadata.get("endgame_min_tile") is not None:
-            endgame_min_tile_meta = int(metadata["endgame_min_tile"])
-        if _load_endgame and metadata.get("endgame_weights"):
-            raw_ew = Path(str(metadata["endgame_weights"]))
-            if raw_ew.is_absolute():
-                resolved_ew = raw_ew
-            elif (npz_path.parent / raw_ew).exists():
-                resolved_ew = npz_path.parent / raw_ew
-            elif (PROJECT_ROOT / raw_ew).exists():
-                resolved_ew = PROJECT_ROOT / raw_ew
-            else:
-                resolved_ew = npz_path.parent / raw_ew
-            endgame_eval = cls.load(
-                resolved_ew,
-                use_c=use_c,
-                _load_endgame=False,
-            )
+        loaded_stages: list[tuple[int, NTupleTDEvaluator]] = []
+        if _load_endgame:
+            raw_stages = metadata.get("stages")
+            if isinstance(raw_stages, list):
+                for entry in raw_stages:
+                    if not isinstance(entry, dict) or not entry.get("weights"):
+                        continue
+                    min_tile_val = int(entry.get("min_tile", 8192))
+                    resolved_stage = _resolve_linked_checkpoint_path(
+                        npz_path, str(entry["weights"])
+                    )
+                    stage_ev = cls.load(
+                        resolved_stage,
+                        use_c=use_c,
+                        _load_endgame=False,
+                    )
+                    loaded_stages.append((min_tile_val, stage_ev))
+            elif metadata.get("endgame_weights"):
+                resolved_ew = _resolve_linked_checkpoint_path(
+                    npz_path, str(metadata["endgame_weights"])
+                )
+                min_tile_val = (
+                    int(metadata["endgame_min_tile"])
+                    if metadata.get("endgame_min_tile") is not None
+                    else 8192
+                )
+                endgame_eval = cls.load(
+                    resolved_ew,
+                    use_c=use_c,
+                    _load_endgame=False,
+                )
+                loaded_stages.append((min_tile_val, endgame_eval))
 
         loaded = cls(
             tuples=resolved_tuples,
@@ -772,8 +804,7 @@ class NTupleTDEvaluator:
             weights=weights,
             metadata=metadata,
             use_c=use_c,
-            endgame_evaluator=endgame_eval,
-            endgame_min_tile=endgame_min_tile_meta,
+            stage_evaluators=loaded_stages or None,
         )
         if expected_layout is not None and loaded.layout_name != expected_layout:
             raise ValueError(
@@ -803,6 +834,18 @@ def _bitboard_any_corner_potential(bb: int, corner_shaping: float) -> tuple[int,
         return max_exp, in_corner, 0.0
     phi = float(corner_shaping) * float(max_exp) * (1.0 if in_corner else -1.0)
     return max_exp, in_corner, phi
+
+
+def _resolve_linked_checkpoint_path(base_npz: Path, raw_path: str | Path) -> Path:
+    """Resolve a linked stage checkpoint relative to base checkpoint or project root."""
+    cand = Path(raw_path)
+    if cand.is_absolute():
+        return cand
+    if (base_npz.parent / cand).exists():
+        return base_npz.parent / cand
+    if (PROJECT_ROOT / cand).exists():
+        return PROJECT_ROOT / cand
+    return base_npz.parent / cand
 
 
 def _max_exp_from_bitboard(bb: int) -> int:

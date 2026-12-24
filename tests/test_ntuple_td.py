@@ -1040,3 +1040,68 @@ def test_train_ntuple_td_with_target_depth_2(tmp_path: Path) -> None:
     meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
     assert meta["target_depth"] == 2
     assert meta["training_history"][-1]["target_depth"] == 2
+
+
+def test_multistage_three_stage_routing_and_roundtrip(tmp_path: Path) -> None:
+    base_path = tmp_path / "base_lt4k.npz"
+    mid_path = tmp_path / "stage_4k.npz"
+    high_path = tmp_path / "stage_8k.npz"
+
+    board_2k = np.array(
+        [[2048, 512, 128, 32], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    board_4k = np.array(
+        [[4096, 512, 128, 32], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    board_8k = np.array(
+        [[8192, 4096, 512, 128], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    bb_2k = board_to_exponents_bitboard(board_2k)
+    bb_4k = board_to_exponents_bitboard(board_4k)
+    bb_8k = board_to_exponents_bitboard(board_8k)
+
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_8k = NTupleTDEvaluator(layout="compact", use_c=True)
+
+    base.update_afterstate_bitboard(bb_2k, target=11111.0, lr=1.0)
+    base.update_afterstate_bitboard(bb_4k, target=1000.0, lr=1.0)
+    base.update_afterstate_bitboard(bb_8k, target=1000.0, lr=1.0)
+
+    stage_4k.update_afterstate_bitboard(bb_4k, target=44444.0, lr=1.0)
+    stage_8k.update_afterstate_bitboard(bb_8k, target=88888.0, lr=1.0)
+
+    stage_4k.save(mid_path)
+    stage_8k.save(high_path)
+
+    # Deliberately supply stages unsorted to verify descending min_tile sorting.
+    base.metadata["stages"] = [
+        {"min_tile": 4096, "weights": mid_path.name},
+        {"min_tile": 8192, "weights": high_path.name},
+    ]
+    base.save(base_path)
+
+    loaded = NTupleTDEvaluator.load(base_path)
+    assert loaded.has_endgame_stage is True
+    assert [t for t, _ in loaded.stage_evaluators] == [8192, 4096]
+
+    assert loaded.evaluate_afterstate_bitboard(bb_2k) == pytest.approx(
+        base.evaluate_afterstate_bitboard(bb_2k)
+    )
+    assert loaded.evaluate_afterstate_bitboard(bb_4k) == pytest.approx(
+        stage_4k.evaluate_afterstate_bitboard(bb_4k)
+    )
+    assert loaded.evaluate_afterstate_bitboard(bb_8k) == pytest.approx(
+        stage_8k.evaluate_afterstate_bitboard(bb_8k)
+    )
+
+    act_4k, val_4k = loaded.select_best_move_bitboard(bb_4k, depth=2, deshape=False)
+    exp_act_4k, exp_val_4k = stage_4k.select_best_move_bitboard(bb_4k, depth=2, deshape=False)
+    assert (act_4k, val_4k) == (exp_act_4k, pytest.approx(exp_val_4k))
+
+    act_8k, val_8k = loaded.select_best_move_bitboard(bb_8k, depth=2, deshape=False)
+    exp_act_8k, exp_val_8k = stage_8k.select_best_move_bitboard(bb_8k, depth=2, deshape=False)
+    assert (act_8k, val_8k) == (exp_act_8k, pytest.approx(exp_val_8k))

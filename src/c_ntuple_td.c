@@ -641,7 +641,7 @@ EXPORT int train_ntuple_batch_c(
     return num_episodes;
 }
 
-#define EMAX_TT_BITS 18
+#define EMAX_TT_BITS 19
 #define EMAX_TT_SIZE (1u << EMAX_TT_BITS)
 #define EMAX_TT_MASK (EMAX_TT_SIZE - 1u)
 
@@ -651,13 +651,33 @@ typedef struct {
     uint32_t gen;
     uint8_t rem_depth;
     uint8_t is_max;
+    uint8_t cprob_q;
+    uint8_t is_exact;
 } EmaxTTEntry;
 
 static EmaxTTEntry g_emax_tt[EMAX_TT_SIZE];
 static uint32_t g_emax_tt_gen = 1u;
 
-static inline uint32_t emax_tt_index(uint64_t bb, int rem_depth, int is_max) {
-    uint64_t h = bb ^ ((uint64_t)((rem_depth << 1) | (is_max & 1)) * 0x9E3779B97F4A7C15ULL);
+static inline uint8_t quantize_cprob(double cprob, double cprob_thresh) {
+    if (cprob_thresh <= 0.0) {
+        return 0u;
+    }
+    if (cprob < cprob_thresh) {
+        return 1u;
+    }
+    double ratio = cprob / cprob_thresh;
+    int q = 2 + (int)(log2(ratio) * 8.0);
+    if (q < 2) {
+        q = 2;
+    } else if (q > 255) {
+        q = 255;
+    }
+    return (uint8_t)q;
+}
+
+static inline uint32_t emax_tt_index(uint64_t bb, int rem_depth, int is_max, uint8_t cprob_q) {
+    uint64_t tag = ((uint64_t)cprob_q << 8) | (uint64_t)((rem_depth << 1) | (is_max & 1));
+    uint64_t h = bb ^ (tag * 0x9E3779B97F4A7C15ULL);
     h ^= h >> 30;
     h *= 0xBF58476D1CE4E5B9ULL;
     h ^= h >> 27;
@@ -720,6 +740,36 @@ static inline double eval_leaf_internal(
     return val;
 }
 
+static inline double eval_max_1ply_leaf(
+    uint64_t bb,
+    double discount,
+    double corner_shaping,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts
+) {
+    double best_val = -1e300;
+    int any_valid = 0;
+    for (int action = 0; action < 4; ++action) {
+        uint32_t rew = 0u;
+        uint64_t cand_bb = step_bb_internal(bb, action, &rew);
+        if (cand_bb != bb) {
+            any_valid = 1;
+            double leaf = eval_leaf_internal(
+                cand_bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
+            );
+            double total = (double)rew + discount * leaf;
+            if (total > best_val) {
+                best_val = total;
+            }
+        }
+    }
+    return any_valid ? best_val : 0.0;
+}
+
 static double expectimax_rec(
     uint64_t bb,
     int rem_depth,
@@ -751,48 +801,89 @@ static double expectimax_rec(
         );
     }
 
-    uint32_t slot = emax_tt_index(bb, rem_depth, is_max_node);
+    const uint8_t cprob_q = quantize_cprob(cprob, cprob_thresh);
+    uint32_t slot = emax_tt_index(bb, rem_depth, is_max_node, cprob_q);
     EmaxTTEntry *entry = &g_emax_tt[slot];
     if (entry->gen == g_emax_tt_gen
         && entry->bb == bb
         && entry->rem_depth == (uint8_t)rem_depth
-        && entry->is_max == (uint8_t)is_max_node) {
-        *out_exact = 1;
+        && entry->is_max == (uint8_t)is_max_node
+        && entry->cprob_q == cprob_q) {
+        *out_exact = (int)entry->is_exact;
         return entry->val;
     }
 
     if (is_max_node) {
-        double best_val = -1e300;
-        int any_valid = 0;
-        int all_exact = 1;
+        uint64_t cand_bbs[4];
+        uint32_t cand_rews[4];
+        double cand_scores[4];
+        int n_valid = 0;
+
         for (int action = 0; action < 4; ++action) {
             uint32_t rew = 0u;
             uint64_t cand_bb = step_bb_internal(bb, action, &rew);
             if (cand_bb != bb) {
-                any_valid = 1;
-                int child_exact = 1;
-                double child = expectimax_rec(
-                    cand_bb, rem_depth - 1, 0, cprob, cprob_thresh, discount, corner_shaping,
-                    num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &child_exact
-                );
-                all_exact &= child_exact;
-                double total = (double)rew + discount * child;
-                if (total > best_val) {
-                    best_val = total;
+                cand_bbs[n_valid] = cand_bb;
+                cand_rews[n_valid] = rew;
+                if (rem_depth >= 3) {
+                    cand_scores[n_valid] = (double)rew + discount * eval_leaf_internal(
+                        cand_bb, corner_shaping, num_tuples, backoff_split, max_exp,
+                        tables, tuple_lens, sym_shifts
+                    );
+                } else {
+                    cand_scores[n_valid] = (double)rew;
                 }
+                n_valid += 1;
             }
         }
-        double res = any_valid ? best_val : 0.0;
-        int exact = any_valid ? all_exact : 1;
-        if (exact) {
-            entry->bb = bb;
-            entry->val = res;
-            entry->gen = g_emax_tt_gen;
-            entry->rem_depth = (uint8_t)rem_depth;
-            entry->is_max = 1u;
+
+        if (n_valid == 0) {
+            *out_exact = 1;
+            return 0.0;
         }
-        *out_exact = exact;
-        return res;
+
+        /* 1-ply move ordering at rem_depth >= 3 so strongest branches populate TT first. */
+        if (rem_depth >= 3 && n_valid > 1) {
+            for (int i = 1; i < n_valid; ++i) {
+                uint64_t kb = cand_bbs[i];
+                uint32_t kr = cand_rews[i];
+                double ks = cand_scores[i];
+                int j = i - 1;
+                while (j >= 0 && cand_scores[j] < ks) {
+                    cand_bbs[j + 1] = cand_bbs[j];
+                    cand_rews[j + 1] = cand_rews[j];
+                    cand_scores[j + 1] = cand_scores[j];
+                    j -= 1;
+                }
+                cand_bbs[j + 1] = kb;
+                cand_rews[j + 1] = kr;
+                cand_scores[j + 1] = ks;
+            }
+        }
+
+        double best_val = -1e300;
+        int all_exact = 1;
+        for (int i = 0; i < n_valid; ++i) {
+            int child_exact = 1;
+            double child = expectimax_rec(
+                cand_bbs[i], rem_depth - 1, 0, cprob, cprob_thresh, discount, corner_shaping,
+                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &child_exact
+            );
+            all_exact &= child_exact;
+            double total = (double)cand_rews[i] + discount * child;
+            if (total > best_val) {
+                best_val = total;
+            }
+        }
+        entry->bb = bb;
+        entry->val = best_val;
+        entry->gen = g_emax_tt_gen;
+        entry->rem_depth = (uint8_t)rem_depth;
+        entry->is_max = 1u;
+        entry->cprob_q = cprob_q;
+        entry->is_exact = (uint8_t)all_exact;
+        *out_exact = all_exact;
+        return best_val;
     }
 
     /* Chance node on afterstate: exact expectation over all empty cells (2 @ 0.9, 4 @ 0.1). */
@@ -814,6 +905,8 @@ static double expectimax_rec(
     const double inv_n = 1.0 / (double)n_empty;
     const double p2 = cprob * (0.9 * inv_n);
     const double p4 = cprob * (0.1 * inv_n);
+    const int skip_rec_2 = (cprob_thresh > 0.0 && rem_depth >= 2 && p2 < cprob_thresh);
+    const int skip_rec_4 = (cprob_thresh > 0.0 && rem_depth >= 2 && p4 < cprob_thresh);
     double sum_expected = 0.0;
     int all_exact = 1;
 
@@ -821,27 +914,46 @@ static double expectimax_rec(
         int ex2 = 1;
         int ex4 = 1;
         uint64_t bb2 = bb | (1ULL << shifts[i]);
-        double v2 = expectimax_rec(
-            bb2, rem_depth - 1, 1, p2, cprob_thresh, discount, corner_shaping,
-            num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex2
-        );
+        double v2;
+        if (skip_rec_2) {
+            v2 = eval_max_1ply_leaf(
+                bb2, discount, corner_shaping, num_tuples, backoff_split, max_exp,
+                tables, tuple_lens, sym_shifts
+            );
+            ex2 = 0;
+        } else {
+            v2 = expectimax_rec(
+                bb2, rem_depth - 1, 1, p2, cprob_thresh, discount, corner_shaping,
+                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex2
+            );
+        }
+
         uint64_t bb4 = bb | (2ULL << shifts[i]);
-        double v4 = expectimax_rec(
-            bb4, rem_depth - 1, 1, p4, cprob_thresh, discount, corner_shaping,
-            num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex4
-        );
+        double v4;
+        if (skip_rec_4) {
+            v4 = eval_max_1ply_leaf(
+                bb4, discount, corner_shaping, num_tuples, backoff_split, max_exp,
+                tables, tuple_lens, sym_shifts
+            );
+            ex4 = 0;
+        } else {
+            v4 = expectimax_rec(
+                bb4, rem_depth - 1, 1, p4, cprob_thresh, discount, corner_shaping,
+                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex4
+            );
+        }
         all_exact &= (ex2 & ex4);
         sum_expected += 0.9 * v2 + 0.1 * v4;
     }
 
     double res = sum_expected * inv_n;
-    if (all_exact) {
-        entry->bb = bb;
-        entry->val = res;
-        entry->gen = g_emax_tt_gen;
-        entry->rem_depth = (uint8_t)rem_depth;
-        entry->is_max = 0u;
-    }
+    entry->bb = bb;
+    entry->val = res;
+    entry->gen = g_emax_tt_gen;
+    entry->rem_depth = (uint8_t)rem_depth;
+    entry->is_max = 0u;
+    entry->cprob_q = cprob_q;
+    entry->is_exact = (uint8_t)all_exact;
     *out_exact = all_exact;
     return res;
 }
