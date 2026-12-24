@@ -926,4 +926,657 @@ def test_benchmark_ntuple_summarize_and_run_smoke(tmp_path: Path) -> None:
     loaded = json.loads(out_json.read_text(encoding="utf-8"))
     assert loaded["games"] == 2
     assert loaded["total_steps"] == smoke["total_steps"]
+    assert loaded["conv_8k_to_16k"] == 0.0
     assert set(loaded["reach_rates"]) == {"2048", "4096", "8192", "16384", "32768"}
+
+
+def test_benchmark_conv_8k_to_16k_and_save_8k_4k_states(
+    monkeypatch, capsys, tmp_path: Path
+) -> None:
+    from scripts.benchmark_ntuple import (
+        parse_args as bench_parse_args,
+        print_benchmark_summary,
+        run_benchmark,
+        summarize_benchmark_results,
+    )
+
+    weights_path = tmp_path / "bench_ntuple.npz"
+    NTupleTDEvaluator().save(weights_path)
+    out_json = tmp_path / "bench_conv.json"
+    out_npy = tmp_path / "captured_8k_4k.npy"
+
+    # 1. Zero-denominator and non-zero conditional conversion reporting.
+    zero_summary = summarize_benchmark_results(
+        [{"score": 5000, "max_tile": 4096, "steps": 250}],
+        wall_elapsed_s=1.0,
+        weights_path=weights_path,
+        lookahead_depth=4,
+        ntuple_endgame_16384=True,
+        adaptive_depth=True,
+        seed=100,
+    )
+    assert zero_summary["conv_8k_to_16k"] == 0.0
+
+    nonzero_summary = summarize_benchmark_results(
+        [
+            {"score": 170000, "max_tile": 8192, "steps": 7000},
+            {"score": 280000, "max_tile": 16384, "steps": 10000},
+        ],
+        wall_elapsed_s=10.0,
+        weights_path=weights_path,
+        lookahead_depth=4,
+        ntuple_endgame_16384=True,
+        adaptive_depth=True,
+        seed=100,
+    )
+    assert nonzero_summary["conv_8k_to_16k"] == pytest.approx(0.5)
+    print_benchmark_summary(nonzero_summary)
+    console_out = capsys.readouterr().out
+    assert "Conv 8k->16k  : 1/2 (50.00% | conv_8k_to_16k=0.5000)" in console_out
+
+    # 2. CLI parsing for --save-8k-4k-states.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "scripts/benchmark_ntuple.py",
+            "--save-8k-4k-states",
+            str(out_npy),
+            "--max-saved-states",
+            "2",
+        ],
+    )
+    parsed = bench_parse_args()
+    assert parsed.save_8k_4k_states == out_npy
+    assert parsed.max_saved_states == 2
+
+    # 3. Capture deduplicates 8192+4096 uint64 states, ignores <4096 2nd-max, and respects cap.
+    b_8k_2k = np.array(
+        [[8192, 2048, 64, 0], [16, 4, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64
+    )
+    b_8k_4k_a = np.array(
+        [[8192, 4096, 64, 0], [16, 4, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64
+    )
+    b_8k_4k_b = np.array(
+        [[8192, 4096, 128, 0], [16, 4, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64
+    )
+    b_8k_4k_c = np.array(
+        [[8192, 4096, 256, 0], [16, 4, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64
+    )
+    seq = [b_8k_2k, b_8k_4k_a, b_8k_4k_a, b_8k_4k_b, b_8k_4k_c]
+    step_idx = {"i": 0}
+
+    def fake_reset(self, seed=None):
+        step_idx["i"] = 0
+        self.board = b_8k_2k.copy()
+        self.score = 0
+        return self.board.copy()
+
+    def fake_step(self, action):
+        pos = min(step_idx["i"], len(seq) - 1)
+        step_idx["i"] += 1
+        self.board = seq[pos].copy()
+        self.score += 100
+        return self.board.copy(), 100, False, {"moved": True}
+
+    monkeypatch.setattr(Env2048, "reset", fake_reset)
+    monkeypatch.setattr(Env2048, "step", fake_step)
+    monkeypatch.setattr(Env2048, "is_game_over", lambda self: False)
+    monkeypatch.setattr("scripts.benchmark_ntuple.choose_best_valid_action", lambda *a, **kw: 0)
+
+    res = run_benchmark(
+        games=1,
+        seed=1,
+        ntuple_weights=weights_path,
+        lookahead_depth=1,
+        output_path=out_json,
+        max_steps=len(seq),
+        save_8k_4k_states=out_npy,
+        max_saved_states=2,
+    )
+    assert out_npy.exists()
+    arr = np.load(out_npy, allow_pickle=False)
+    assert arr.dtype == np.uint64
+    assert list(arr) == [
+        board_to_exponents_bitboard(b_8k_4k_a),
+        board_to_exponents_bitboard(b_8k_4k_b),
+    ]
+    assert res["saved_8k_4k_states"] == {"path": str(out_npy), "count": 2, "cap": 2}
+
+
+def test_linked_endgame_metadata_routing_and_roundtrip(tmp_path: Path) -> None:
+    base_path = tmp_path / "base.npz"
+    endgame_path = tmp_path / "endgame_8k.npz"
+
+    # Single-stage checkpoint remains backward compatible with no linked endgame stage.
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    assert base.has_endgame_stage is False
+    base.save(base_path)
+    single_loaded = NTupleTDEvaluator.load(base_path)
+    assert single_loaded.has_endgame_stage is False
+    assert single_loaded.endgame_evaluator is None
+
+    # Prepare distinct values on <8192 vs >=8192 boards between base and endgame stages.
+    board_4096 = np.array(
+        [[4096, 512, 128, 32], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    board_8192 = np.array(
+        [[8192, 4096, 512, 128], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    bb_4096 = board_to_exponents_bitboard(board_4096)
+    bb_8192 = board_to_exponents_bitboard(board_8192)
+
+    base.update_afterstate_bitboard(bb_4096, target=12000.0, lr=1.0)
+    base.update_afterstate_bitboard(bb_8192, target=5000.0, lr=1.0)
+
+    endgame = NTupleTDEvaluator(layout="compact", use_c=True)
+    endgame.update_afterstate_bitboard(bb_8192, target=90000.0, lr=1.0)
+    endgame.save(endgame_path)
+
+    base.metadata["endgame_weights"] = endgame_path.name
+    base.metadata["endgame_min_tile"] = 8192
+    base.save(base_path)
+
+    linked = NTupleTDEvaluator.load(base_path)
+    assert linked.has_endgame_stage is True
+    assert linked.endgame_evaluator is not None
+    assert linked.metadata["endgame_weights"] == endgame_path.name
+    assert linked.metadata["endgame_min_tile"] == 8192
+
+    # <8192 routes to base; >=8192 routes to linked endgame evaluator.
+    assert linked.evaluate_afterstate_bitboard(bb_4096) == pytest.approx(
+        base.evaluate_afterstate_bitboard(bb_4096)
+    )
+    assert linked.evaluate_afterstate_bitboard(bb_8192) == pytest.approx(
+        endgame.evaluate_afterstate_bitboard(bb_8192)
+    )
+
+    # Routing also applies to Expectimax move selection at >= 8192.
+    act_linked, val_linked = linked.select_best_move_bitboard(bb_8192, depth=2, deshape=False)
+    act_end, val_end = endgame.select_best_move_bitboard(bb_8192, depth=2, deshape=False)
+    assert act_linked == act_end
+    assert val_linked == pytest.approx(val_end)
+
+
+def test_train_ntuple_td_with_initial_states_npy(tmp_path: Path) -> None:
+    board_8k4k = np.array(
+        [[8192, 4096, 512, 128], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    init_path = tmp_path / "endgame_states.npy"
+    np.save(init_path, np.array([board_to_exponents_bitboard(board_8k4k)], dtype=np.uint64))
+
+    ckpt = tmp_path / "ft_ckpt.npz"
+    summary = train_ntuple_td(
+        episodes=5,
+        max_steps=10,
+        lr=0.001,
+        lr_end=0.0005,
+        gamma=1.0,
+        lam=0.0,
+        epsilon_start=0.001,
+        epsilon_end=0.0,
+        corner_shaping=0.0,
+        seed=11,
+        layout="compact",
+        save_path=ckpt,
+        initial_states=init_path,
+        verbose=False,
+    )
+    assert summary["episodes"] == 5
+    assert summary["best_max_tile"] >= 8192
+    meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["initial_states"] == str(init_path)
+    assert meta["initial_states_count"] == 1
+    assert meta["training_history"][-1]["episodes_added"] == 5
+
+
+def test_train_ntuple_td_with_target_depth_2(tmp_path: Path) -> None:
+    ckpt = tmp_path / "td_d2.npz"
+    summary = train_ntuple_td(
+        episodes=4,
+        max_steps=15,
+        lr=0.01,
+        lr_end=0.005,
+        gamma=1.0,
+        lam=0.0,
+        epsilon_start=0.0,
+        epsilon_end=0.0,
+        corner_shaping=0.0,
+        seed=13,
+        layout="compact",
+        save_path=ckpt,
+        target_depth=2,
+        verbose=False,
+    )
+    assert summary["episodes"] == 4
+    meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["target_depth"] == 2
+    assert meta["training_history"][-1]["target_depth"] == 2
+
+
+def test_multistage_three_stage_routing_and_roundtrip(tmp_path: Path) -> None:
+    base_path = tmp_path / "base_lt4k.npz"
+    mid_path = tmp_path / "stage_4k.npz"
+    high_path = tmp_path / "stage_8k.npz"
+
+    board_2k = np.array(
+        [[2048, 512, 128, 32], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    board_4k = np.array(
+        [[4096, 512, 128, 32], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    board_8k = np.array(
+        [[8192, 4096, 512, 128], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    bb_2k = board_to_exponents_bitboard(board_2k)
+    bb_4k = board_to_exponents_bitboard(board_4k)
+    bb_8k = board_to_exponents_bitboard(board_8k)
+
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_8k = NTupleTDEvaluator(layout="compact", use_c=True)
+
+    base.update_afterstate_bitboard(bb_2k, target=11111.0, lr=1.0)
+    base.update_afterstate_bitboard(bb_4k, target=1000.0, lr=1.0)
+    base.update_afterstate_bitboard(bb_8k, target=1000.0, lr=1.0)
+
+    stage_4k.update_afterstate_bitboard(bb_4k, target=44444.0, lr=1.0)
+    stage_8k.update_afterstate_bitboard(bb_8k, target=88888.0, lr=1.0)
+
+    stage_4k.save(mid_path)
+    stage_8k.save(high_path)
+
+    # Deliberately supply stages unsorted to verify descending min_tile sorting.
+    base.metadata["stages"] = [
+        {"min_tile": 4096, "weights": mid_path.name},
+        {"min_tile": 8192, "weights": high_path.name},
+    ]
+    base.save(base_path)
+
+    loaded = NTupleTDEvaluator.load(base_path)
+    assert loaded.has_endgame_stage is True
+    assert [t for t, _ in loaded.stage_evaluators] == [8192, 4096]
+
+    assert loaded.evaluate_afterstate_bitboard(bb_2k) == pytest.approx(
+        base.evaluate_afterstate_bitboard(bb_2k)
+    )
+    assert loaded.evaluate_afterstate_bitboard(bb_4k) == pytest.approx(
+        stage_4k.evaluate_afterstate_bitboard(bb_4k)
+    )
+    assert loaded.evaluate_afterstate_bitboard(bb_8k) == pytest.approx(
+        stage_8k.evaluate_afterstate_bitboard(bb_8k)
+    )
+
+    act_4k, val_4k = loaded.select_best_move_bitboard(bb_4k, depth=2, deshape=False)
+    exp_act_4k, exp_val_4k = stage_4k.select_best_move_bitboard(bb_4k, depth=2, deshape=False)
+    assert (act_4k, val_4k) == (exp_act_4k, pytest.approx(exp_val_4k))
+
+    act_8k, val_8k = loaded.select_best_move_bitboard(bb_8k, depth=2, deshape=False)
+    exp_act_8k, exp_val_8k = stage_8k.select_best_move_bitboard(bb_8k, depth=2, deshape=False)
+    assert (act_8k, val_8k) == (exp_act_8k, pytest.approx(exp_val_8k))
+
+
+def test_c_multistage_leaf_boundary_routing_and_tt_invalidation() -> None:
+    """Expectimax in C routes child leaves across <4096 / 4096 / 8192 boundaries and invalidates TT."""
+    # Action 1 (DOWN) slides cols 1..3 keeping max=2048 with room for ply 2/3 without merging max;
+    # Actions 2/3 (LEFT/RIGHT) merge 2048+2048 -> 4096 on ply 1.
+    boundary_2k = np.array(
+        [
+            [2048, 2048, 1024, 512],
+            [256, 128, 64, 32],
+            [16, 8, 4, 0],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    bb_2k = board_to_exponents_bitboard(boundary_2k)
+
+    # Action 1 (DOWN) keeps max=4096; Actions 2/3 (LEFT/RIGHT) merge 4096+4096 -> 8192 on ply 1.
+    boundary_4k = np.array(
+        [
+            [4096, 4096, 1024, 512],
+            [256, 128, 64, 32],
+            [16, 8, 4, 0],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    bb_4k = board_to_exponents_bitboard(boundary_4k)
+
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_8k = NTupleTDEvaluator(layout="compact", use_c=True)
+
+    for tbl in base.tables:
+        tbl.fill(1000.0)
+    for tbl in stage_4k.tables:
+        tbl.fill(-100000.0)
+    for tbl in stage_8k.tables:
+        tbl.fill(-200000.0)
+
+    staged = NTupleTDEvaluator(
+        layout="compact",
+        weights=base.tables,
+        use_c=True,
+        stage_evaluators=[(4096, stage_4k), (8192, stage_8k)],
+    )
+    assert staged._c_stages_arr is not None
+    assert staged._c_stage_count == 3
+
+    # Root is 2048 (<4096): merging to 4096 enters stage_4k (-100k), so C avoids merge and picks DOWN (1).
+    act_c, val_c = staged.select_best_move_bitboard(bb_2k, depth=3, discount=1.0, deshape=False)
+    assert act_c == 1
+    assert val_c >= 1000.0
+
+    # Root is 4096: merging to 8192 enters stage_8k (-200k), so C keeps max=4096 via DOWN (1).
+    act_4k, val_4k = staged.select_best_move_bitboard(bb_4k, depth=3, discount=1.0, deshape=False)
+    assert act_4k == 1
+    assert -100000.0 <= val_4k < -90000.0
+
+    # Changing stage_8k weights between consecutive C calls must not serve stale TT entries.
+    for tbl in stage_8k.tables:
+        tbl.fill(250000.0)
+    act_4k_after, val_4k_after = staged.select_best_move_bitboard(
+        bb_4k, depth=3, discount=1.0, deshape=False
+    )
+    assert act_4k_after in (2, 3)
+    assert val_4k_after > 200000.0
+
+    # Omitting staged C descriptors preserves legacy root-level Python routing (picks merge on base).
+    staged._c_stages_arr = None
+    act_fallback, val_fallback = staged.select_best_move_bitboard(
+        bb_2k, depth=2, discount=1.0, deshape=False
+    )
+    assert act_fallback in (2, 3)
+    assert val_fallback >= 5096.0
+
+
+def test_c_multistage_exact_equivalence_when_all_stages_share_tables() -> None:
+    """When all stages point to identical tables, staged C matches single-stage C exactly."""
+    boards = [
+        np.array([[2048, 2048, 512, 128], [256, 64, 32, 16], [8, 4, 2, 0], [0, 0, 0, 0]], dtype=np.int64),
+        np.array([[4096, 4096, 512, 128], [256, 64, 32, 16], [8, 4, 2, 0], [0, 0, 0, 0]], dtype=np.int64),
+        np.array([[8192, 4096, 512, 128], [256, 64, 32, 16], [8, 4, 2, 0], [0, 0, 0, 0]], dtype=np.int64),
+    ]
+    bbs = [board_to_exponents_bitboard(b) for b in boards]
+
+    # Always verify on a non-zero 6tuple_backoff evaluator.
+    synth = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    rng = np.random.default_rng(7)
+    for tbl in synth.tables[: synth.backoff_split]:
+        tbl[:] = rng.normal(loc=5000.0, scale=250.0, size=tbl.shape).astype(np.float32)
+    for tbl in synth.tables[synth.backoff_split :]:
+        tbl[:] = rng.normal(loc=0.0, scale=50.0, size=tbl.shape).astype(np.float32)
+
+    synth_staged = NTupleTDEvaluator(
+        layout="6tuple_backoff",
+        weights=synth.tables,
+        metadata={"gamma": 1.0, "corner_shaping": 0.0},
+        use_c=True,
+        stage_evaluators=[(4096, synth), (8192, synth)],
+    )
+    for bb in bbs:
+        a1, v1 = synth.select_best_move_bitboard(
+            bb, depth=4, discount=1.0, deshape=False, endgame_depth5=True, endgame_16384=True
+        )
+        a2, v2 = synth_staged.select_best_move_bitboard(
+            bb, depth=4, discount=1.0, deshape=False, endgame_depth5=True, endgame_16384=True
+        )
+        assert a2 == a1
+        assert v2 == pytest.approx(v1, rel=0.0, abs=1e-9)
+
+    # Also verify exact equivalence with the real 2m5 checkpoint when present locally.
+    m25_path = Path(__file__).resolve().parent.parent / "models" / "ntuple_td_6t_backoff_g1_2m5.npz"
+    if m25_path.exists():
+        m25 = NTupleTDEvaluator.load(m25_path, use_c=True)
+        m25_staged = NTupleTDEvaluator(
+            tuples=m25.tuples,
+            max_exp=m25.max_exp,
+            backoff_split=m25.backoff_split,
+            weights=m25.tables,
+            metadata=dict(m25.metadata),
+            use_c=True,
+            stage_evaluators=[(4096, m25), (8192, m25)],
+        )
+        for bb in bbs:
+            a1, v1 = m25.select_best_move_bitboard(
+                bb, depth=4, discount=1.0, deshape=False, endgame_depth5=True, endgame_16384=True
+            )
+            a2, v2 = m25_staged.select_best_move_bitboard(
+                bb, depth=4, discount=1.0, deshape=False, endgame_depth5=True, endgame_16384=True
+            )
+            assert a2 == a1
+            assert v2 == pytest.approx(v1, rel=0.0, abs=1e-9)
+
+
+def test_mixed_replay_ratio_training(tmp_path: Path) -> None:
+    board_8k4k = np.array(
+        [[8192, 4096, 512, 128], [256, 64, 16, 8], [4, 2, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    init_path = tmp_path / "replay_states.npy"
+    np.save(init_path, np.array([board_to_exponents_bitboard(board_8k4k)], dtype=np.uint64))
+
+    ckpt = tmp_path / "mixed_replay.npz"
+    summary = train_ntuple_td(
+        episodes=10,
+        max_steps=8,
+        lr=0.005,
+        lr_end=0.002,
+        gamma=1.0,
+        lam=0.0,
+        epsilon_start=0.001,
+        epsilon_end=0.0,
+        corner_shaping=0.0,
+        seed=5,
+        layout="compact",
+        save_path=ckpt,
+        initial_states=init_path,
+        replay_ratio=0.2,
+        verbose=False,
+    )
+    assert summary["episodes"] == 10
+    meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["replay_ratio"] == pytest.approx(0.2)
+    assert meta["initial_states_count"] == 1
+
+
+def test_c_budgeted_id_fallback_when_no_budget() -> None:
+    """When time_budget_ms<=0 and node_budget<=0, budgeted C entry matches fixed-depth exactly."""
+    import ctypes
+    from src.ntuple_td import _C_LIB
+
+    assert _C_LIB is not None and hasattr(_C_LIB, "expectimax_best_move_staged_budget_c")
+
+    base = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    stage_8k = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    rng = np.random.default_rng(19)
+    for ev_s, base_val in ((base, 4000.0), (stage_4k, 6000.0), (stage_8k, 8000.0)):
+        for tbl in ev_s.tables[: ev_s.backoff_split]:
+            tbl[:] = rng.normal(loc=base_val, scale=150.0, size=tbl.shape).astype(np.float32)
+        for tbl in ev_s.tables[ev_s.backoff_split :]:
+            tbl[:] = rng.normal(loc=0.0, scale=25.0, size=tbl.shape).astype(np.float32)
+
+    staged = NTupleTDEvaluator(
+        layout="6tuple_backoff",
+        weights=base.tables,
+        metadata={"gamma": 1.0, "corner_shaping": 0.0},
+        use_c=True,
+        stage_evaluators=[(4096, stage_4k), (8192, stage_8k)],
+    )
+    boards = [
+        np.array([[2048, 2048, 512, 128], [256, 64, 32, 16], [8, 4, 0, 0], [0, 0, 0, 0]], dtype=np.int64),
+        np.array([[8192, 4096, 512, 128], [256, 64, 32, 16], [8, 4, 2, 0], [0, 0, 0, 0]], dtype=np.int64),
+    ]
+    for b in boards:
+        bb = board_to_exponents_bitboard(b)
+        act_fixed, val_fixed = staged.select_best_move_bitboard(
+            bb, depth=4, discount=1.0, deshape=False, endgame_depth5=True, endgame_16384=True
+        )
+        act_zero_b, val_zero_b = staged.select_best_move_bitboard(
+            bb,
+            depth=4,
+            discount=1.0,
+            deshape=False,
+            endgame_depth5=True,
+            endgame_16384=True,
+            time_budget_ms=0.0,
+            node_budget=0,
+        )
+        assert (act_zero_b, val_zero_b) == (act_fixed, pytest.approx(val_fixed, rel=0.0, abs=1e-12))
+
+        c_score = ctypes.c_double(0.0)
+        c_depth = ctypes.c_int(0)
+        c_act = int(
+            _C_LIB.expectimax_best_move_staged_budget_c(
+                ctypes.c_uint64(bb),
+                4,
+                1.0,
+                0,
+                0.0,
+                1,
+                1,
+                staged._c_stage_count,
+                staged._c_stages_arr,
+                0.0,
+                0,
+                ctypes.byref(c_score),
+                ctypes.byref(c_depth),
+            )
+        )
+        assert c_act == act_fixed
+        assert float(c_score.value) == pytest.approx(val_fixed, rel=0.0, abs=1e-12)
+        assert int(c_depth.value) in (4, 5, 6)
+
+
+def test_c_budgeted_id_expiry_aborts_cleanly_and_returns_completed_depth() -> None:
+    """Budgeted ID cleanly returns last fully completed depth when time or node budget expires."""
+    board_open = np.array(
+        [[4096, 2048, 512, 128], [256, 64, 32, 16], [8, 4, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    bb = board_to_exponents_bitboard(board_open)
+
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="compact", use_c=True)
+    rng = np.random.default_rng(31)
+    for tbl in base.tables:
+        tbl[:] = rng.normal(loc=5000.0, scale=200.0, size=tbl.shape).astype(np.float32)
+    for tbl in stage_4k.tables:
+        tbl[:] = rng.normal(loc=9000.0, scale=200.0, size=tbl.shape).astype(np.float32)
+
+    staged = NTupleTDEvaluator(
+        layout="compact",
+        weights=base.tables,
+        metadata={"gamma": 1.0, "corner_shaping": 0.0},
+        use_c=True,
+        stage_evaluators=[(4096, stage_4k)],
+    )
+
+    # Tight node_budget=1 aborts d=2 and falls back to completed 1-ply seed (d=1).
+    act_n1, val_n1 = staged.select_best_move_bitboard(
+        bb, depth=5, discount=1.0, deshape=False, node_budget=1
+    )
+    assert staged.last_depth_reached == 1
+    exp_act_d1, exp_val_d1 = staged.select_best_move_bitboard(
+        bb, depth=1, discount=1.0, deshape=False
+    )
+    assert (act_n1, val_n1) == (exp_act_d1, pytest.approx(exp_val_d1, rel=0.0, abs=1e-9))
+
+    # Mid node_budget=300 completes d=2 and aborts partway through d=3/d=4 without corrupting d=2 result.
+    act_mid, val_mid = staged.select_best_move_bitboard(
+        bb, depth=5, discount=1.0, deshape=False, endgame_depth5=False, node_budget=300
+    )
+    reached_mid = staged.last_depth_reached
+    assert 2 <= reached_mid < 5
+    exp_act_mid, exp_val_mid = staged.select_best_move_bitboard(
+        bb, depth=reached_mid, discount=1.0, deshape=False, endgame_depth5=False
+    )
+    assert (act_mid, val_mid) == (exp_act_mid, pytest.approx(exp_val_mid, rel=1e-6, abs=1e-4))
+
+    # Tiny time_budget_ms aborts cleanly and still returns a valid move (>=1 ply).
+    act_t0, val_t0 = staged.select_best_move_bitboard(
+        bb, depth=5, discount=1.0, deshape=False, time_budget_ms=0.001
+    )
+    assert act_t0 in (0, 1, 2, 3)
+    assert staged.last_depth_reached >= 1
+    assert np.isfinite(val_t0)
+
+    # Generous budget reaches max depth and agrees with fixed depth=4.
+    act_full, val_full = staged.select_best_move_bitboard(
+        bb,
+        depth=4,
+        discount=1.0,
+        deshape=False,
+        endgame_depth5=False,
+        node_budget=5_000_000,
+    )
+    assert staged.last_depth_reached == 4
+    exp_act_d4, exp_val_d4 = staged.select_best_move_bitboard(
+        bb, depth=4, discount=1.0, deshape=False, endgame_depth5=False
+    )
+    assert (act_full, val_full) == (exp_act_d4, pytest.approx(exp_val_d4, rel=1e-6, abs=1e-4))
+
+
+def test_c_budgeted_id_tt_guard_across_depths_and_stage_boundaries() -> None:
+    """TT generation resets per ID depth and aborts do not leak across depths or table updates."""
+    boundary_2k = np.array(
+        [
+            [2048, 2048, 1024, 512],
+            [256, 128, 64, 32],
+            [16, 8, 4, 0],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    bb_2k = board_to_exponents_bitboard(boundary_2k)
+
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="compact", use_c=True)
+    for tbl in base.tables:
+        tbl.fill(1000.0)
+    for tbl in stage_4k.tables:
+        tbl.fill(-100000.0)
+
+    staged = NTupleTDEvaluator(
+        layout="compact",
+        weights=base.tables,
+        metadata={"gamma": 1.0, "corner_shaping": 0.0},
+        use_c=True,
+        stage_evaluators=[(4096, stage_4k)],
+    )
+
+    # Run budgeted ID that completes d=2 and aborts mid-d=3 on stage boundary.
+    act_abort, val_abort = staged.select_best_move_bitboard(
+        bb_2k, depth=3, discount=1.0, deshape=False, node_budget=60
+    )
+    assert staged.last_depth_reached in (1, 2, 3)
+    assert act_abort == 1
+    assert val_abort >= 1000.0
+
+    # Generous ID reaching depth=3 matches fixed depth=3 cleanly across stage boundaries.
+    act_d3, val_d3 = staged.select_best_move_bitboard(
+        bb_2k, depth=3, discount=1.0, deshape=False, node_budget=1_000_000
+    )
+    assert staged.last_depth_reached == 3
+    fixed_act_d3, fixed_val_d3 = staged.select_best_move_bitboard(
+        bb_2k, depth=3, discount=1.0, deshape=False
+    )
+    assert (act_d3, val_d3) == (fixed_act_d3, pytest.approx(fixed_val_d3, rel=0.0, abs=1e-9))
+
+    # Mutate stage_4k weights and re-run: neither cross-call TT nor previous abort may leak.
+    for tbl in stage_4k.tables:
+        tbl.fill(250000.0)
+    act_new, val_new = staged.select_best_move_bitboard(
+        bb_2k, depth=3, discount=1.0, deshape=False, time_budget_ms=500.0
+    )
+    assert act_new in (2, 3)
+    assert staged.last_depth_reached == 3
+    assert val_new > 200000.0

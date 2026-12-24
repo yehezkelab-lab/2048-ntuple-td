@@ -23,8 +23,23 @@ Measured via [scripts/benchmark_ntuple.py](scripts/benchmark_ntuple.py) (`20` lo
 | Reach Rate `>= 2048` | **100.0%** (`20/20`) |
 | Reach Rate `>= 4096` | **100.0%** (`20/20`) |
 | Reach Rate `>= 8192` | **75.0%** (`15/20`) |
-| Reach Rate `>= 16384` | **0.0%** (`0/20` in this 20-game seed window; `16384+8192+4096` peak observed in longer `--mode fast` runs) |
+| Reach Rate `>= 16384` | **0.0%** (`0/20` in `seed=100`, `depth=4`; see seed/regime breakdown below; `16384+8192+4096` peak observed in longer `--mode fast` runs) |
 | Reach Rate `>= 32768` | **0.0%** (`0/20`) |
+
+### Multi-Stage & Seed/Depth Regimes (`16384` Reach & `conv_8k_to_16k`)
+
+Conditional `16384` conversion (`conv_8k_to_16k = count_16384 / count_8192`) separated by evaluation seed and lookahead regime:
+
+| Checkpoint / Candidate | Regime (`seed`, `games`, `depth`) | Avg Score | Median Score | `>= 8192` | `>= 16384` | `conv_8k_to_16k` | Throughput |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2m5` Baseline | `seed=100`, `20g`, `d=4` | `143,491.8` | `167,330.0` | `15/20` (`75.0%`) | `0/20` (`0.0%`) | `0/15` (`0.00%`) | `65.36 moves/s` |
+| `staged_replay` (experimental, 29k buffer, Py root) | `seed=100`, `20g`, `d=4` | `131,974.0` | `131,746.0` | `15/20` (`75.0%`) | `1/20` (`5.0%`) | `1/15` (`6.67%`) | `77.52 moves/s` |
+| `staged_r48k` (experimental, 48k buffer, C leaf) | `seed=100`, `20g`, `d=4` | **`146,834.4`** | `147,090.0` | `15/20` (`75.0%`) | **`2/20`** (`10.0%`) | **`2/15` (`13.33%`)** | `77.31 moves/s` |
+| `2m5` Baseline | `seed=200`, `50g`, `d=4` | `142,230.3` | `157,052.0` | `38/50` (`76.0%`) | `2/50` (`4.0%`) | `2/38` (`5.26%`) | `62.68 moves/s` |
+| `2m5` Baseline (pre-PR1 C) | `seed=200`, `50g`, `d=5` | **`144,801.7`** | **`166,230.0`** | `38/50` (`76.0%`) | `2/50` (`4.0%`) | `2/38` (`5.26%`) | `31.82 moves/s` |
+| `staged_r48k` (experimental, 48k buffer, C leaf) | `seed=200`, `50g`, `d=5` | `141,545.4` | `153,554.0` | `38/50` (`76.0%`) | **`3/50`** (`6.0%`) | **`3/38` (`7.89%`)** | **`40.12 moves/s`** |
+
+> **Notes:** All runs use `--ntuple-endgame-16384 --adaptive-depth`. The throughput gain from `31.82` to `40.12 moves/s` (`+26.1%`) largely reflects inheriting `perf/c-expectimax-tt-ordering` (`2708056`: quantized-`cprob` TT caching, `p4` pruning skip, and 1-ply move ordering), whereas the multi-stage C leaf router (`f3778bc`) itself adds `<1%` overhead (`+0.54%` at `empty=2`, `+0.92%` at `empty=3`). Because `2m5` maintains higher average/median score out-of-sample on `seed=200`, `2m5` remains the default baseline while `staged_r48k` is kept as an experimental candidate.
 
 Reproduce cleanly anytime:
 ```powershell

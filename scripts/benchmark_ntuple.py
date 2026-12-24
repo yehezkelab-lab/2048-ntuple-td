@@ -18,8 +18,14 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.live_ui_agent import format_duration, run_fast_local_games
-from src.ntuple_td import has_c_backend
+from src.env_2048 import Env2048
+from src.live_ui_agent import (
+    choose_best_valid_action,
+    format_duration,
+    resolve_ntuple_evaluator,
+    run_fast_local_games,
+)
+from src.ntuple_td import board_to_exponents_bitboard, has_c_backend
 
 TARGET_TILES: tuple[int, ...] = (2048, 4096, 8192, 16384, 32768)
 DEFAULT_WEIGHTS_PATH = PROJECT_ROOT / "models" / "ntuple_td_6t_backoff_g1_2m5.npz"
@@ -59,6 +65,11 @@ def summarize_benchmark_results(
     max_tile_distribution = {
         str(tile): dist_counter[tile] for tile in sorted(dist_counter)
     }
+    count_8192 = int(reach_rates["8192"]["count"])
+    count_16384 = int(reach_rates["16384"]["count"])
+    conv_8k_to_16k = (
+        float(count_16384) / float(count_8192) if count_8192 > 0 else 0.0
+    )
 
     flags = [
         "--evaluator ntuple",
@@ -89,6 +100,7 @@ def summarize_benchmark_results(
         "wall_elapsed_formatted": format_duration(elapsed),
         "moves_per_sec": round(float(total_steps) / elapsed, 2),
         "reach_rates": reach_rates,
+        "conv_8k_to_16k": conv_8k_to_16k,
         "max_tile_distribution": max_tile_distribution,
     }
 
@@ -114,7 +126,85 @@ def print_benchmark_summary(summary: dict[str, Any]) -> None:
         print(
             f"  >= {tile:>5}: {entry['count']:>3}/{summary['games']} ({entry['pct']:>6.2f}%)"
         )
+    c8k = int(summary["reach_rates"]["8192"]["count"])
+    c16k = int(summary["reach_rates"]["16384"]["count"])
+    conv = float(summary.get("conv_8k_to_16k", 0.0))
+    print(f"Conv 8k->16k  : {c16k}/{c8k} ({100.0 * conv:.2f}% | conv_8k_to_16k={conv:.4f})")
     print(f"Max Tile Dist : {summary['max_tile_distribution']}")
+
+
+def _run_games_with_8k4k_capture(
+    *,
+    games: int,
+    ntuple_weights: Path,
+    lookahead_depth: int,
+    ntuple_endgame_16384: bool,
+    adaptive_depth: bool,
+    seed: int | None,
+    max_steps: int | None,
+    max_saved_states: int,
+) -> tuple[list[dict[str, Any]], np.ndarray]:
+    """Run N local games while capturing deduplicated 8192+4096 uint64 bitboards."""
+    active_eval, active_ntuple = resolve_ntuple_evaluator("ntuple", ntuple_weights)
+    env = Env2048(seed=seed)
+    results: list[dict[str, Any]] = []
+    captured: dict[int, None] = {}
+
+    for idx in range(games):
+        game_idx = idx + 1
+        game_seed = None if seed is None else seed + idx
+        board = env.reset(seed=game_seed)
+        steps = 0
+        start_time = time.perf_counter()
+
+        while not env.is_game_over():
+            if max_steps is not None and steps >= max_steps:
+                break
+            action = choose_best_valid_action(
+                None,
+                board,
+                lookahead_depth=lookahead_depth,
+                evaluator=active_eval,
+                ntuple_evaluator=active_ntuple,
+                ntuple_endgame_16384=ntuple_endgame_16384,
+                adaptive_depth=adaptive_depth,
+            )
+            if action is None:
+                break
+            board, _, _, info = env.step(action)
+            if not info["moved"]:
+                continue
+            steps += 1
+            if len(captured) < max_saved_states:
+                flat_sorted = np.sort(board.ravel())
+                if int(flat_sorted[-1]) >= 8192 and int(flat_sorted[-2]) >= 4096:
+                    if not env.is_game_over():
+                        captured[int(board_to_exponents_bitboard(board))] = None
+
+        elapsed = max(1e-6, time.perf_counter() - start_time)
+        flat_sorted = np.sort(board.ravel())
+        max_tile = int(flat_sorted[-1])
+        second_max_tile = int(flat_sorted[-2])
+        empty_cells = int(np.sum(board == 0))
+        score = int(env.score)
+        print(
+            f"Fast Local (game {game_idx}/{games}) -> "
+            f"Score: {score} | Max Tile: {max_tile} | "
+            f"2nd Max: {second_max_tile} | Empty: {empty_cells} | "
+            f"Moves: {steps} | Time: {format_duration(elapsed)} ({steps / elapsed:.1f} moves/s)"
+        )
+        results.append(
+            {
+                "game": game_idx,
+                "score": score,
+                "max_tile": max_tile,
+                "second_max_tile": second_max_tile,
+                "empty_cells": empty_cells,
+                "steps": steps,
+            }
+        )
+
+    return results, np.array(list(captured.keys()), dtype=np.uint64)
 
 
 def run_benchmark(
@@ -127,10 +217,14 @@ def run_benchmark(
     adaptive_depth: bool = True,
     output_path: Path = DEFAULT_SUMMARY_PATH,
     max_steps: int | None = None,
+    save_8k_4k_states: Path | None = None,
+    max_saved_states: int = 50_000,
 ) -> dict[str, Any]:
     """Run N fast local games, summarize reach rates, and save JSON summary."""
     if games <= 0:
         raise ValueError("--games must be positive for benchmarking.")
+    if max_saved_states <= 0:
+        raise ValueError("--max-saved-states must be positive.")
     if not ntuple_weights.exists():
         raise FileNotFoundError(
             f"N-tuple weights file not found: {ntuple_weights}. "
@@ -138,18 +232,31 @@ def run_benchmark(
         )
 
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="2048_bench_") as tmp_dir:
-        results = run_fast_local_games(
+    captured_states: np.ndarray | None = None
+    if save_8k_4k_states is not None:
+        results, captured_states = _run_games_with_8k4k_capture(
             games=games,
+            ntuple_weights=ntuple_weights,
             lookahead_depth=lookahead_depth,
-            evaluator="ntuple",
-            ntuple_weights_path=ntuple_weights,
             ntuple_endgame_16384=ntuple_endgame_16384,
             adaptive_depth=adaptive_depth,
             seed=seed,
             max_steps=max_steps,
-            bests_dir=Path(tmp_dir),
+            max_saved_states=int(max_saved_states),
         )
+    else:
+        with tempfile.TemporaryDirectory(prefix="2048_bench_") as tmp_dir:
+            results = run_fast_local_games(
+                games=games,
+                lookahead_depth=lookahead_depth,
+                evaluator="ntuple",
+                ntuple_weights_path=ntuple_weights,
+                ntuple_endgame_16384=ntuple_endgame_16384,
+                adaptive_depth=adaptive_depth,
+                seed=seed,
+                max_steps=max_steps,
+                bests_dir=Path(tmp_dir),
+            )
     wall_elapsed_s = time.perf_counter() - t0
 
     summary = summarize_benchmark_results(
@@ -161,9 +268,23 @@ def run_benchmark(
         adaptive_depth=adaptive_depth,
         seed=seed,
     )
+    if save_8k_4k_states is not None and captured_states is not None:
+        save_8k_4k_states.parent.mkdir(parents=True, exist_ok=True)
+        np.save(save_8k_4k_states, captured_states)
+        summary["saved_8k_4k_states"] = {
+            "path": str(save_8k_4k_states),
+            "count": int(captured_states.size),
+            "cap": int(max_saved_states),
+        }
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print_benchmark_summary(summary)
+    if save_8k_4k_states is not None and captured_states is not None:
+        print(
+            f"Saved {int(captured_states.size)} unique 8192+4096 uint64 states "
+            f"(cap={int(max_saved_states)}) to: {save_8k_4k_states}"
+        )
     print(f"Saved JSON summary to: {output_path}")
     return summary
 
@@ -198,6 +319,18 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_SUMMARY_PATH,
     )
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument(
+        "--save-8k-4k-states",
+        type=Path,
+        default=None,
+        help="Optional .npy path to save deduplicated uint64 bitboards with max>=8192 and 2nd>=4096.",
+    )
+    parser.add_argument(
+        "--max-saved-states",
+        type=int,
+        default=50_000,
+        help="Maximum unique 8192+4096 bitboards saved when --save-8k-4k-states is set.",
+    )
     return parser.parse_args()
 
 
@@ -212,4 +345,6 @@ if __name__ == "__main__":
         adaptive_depth=args.adaptive_depth,
         output_path=args.output_path,
         max_steps=args.max_steps,
+        save_8k_4k_states=args.save_8k_4k_states,
+        max_saved_states=args.max_saved_states,
     )

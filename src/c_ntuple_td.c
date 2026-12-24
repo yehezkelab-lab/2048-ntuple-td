@@ -12,15 +12,31 @@
 #include <math.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #define EXPORT __declspec(dllexport)
 #else
+#include <time.h>
 #define EXPORT
 #endif
 
 #define MAX_BITBOARD_EXP 15
 #define MAX_TUPLES 16
 #define MAX_TUPLE_LEN 6
+#define MAX_EVAL_STAGES 4
 #define TRAJ_CAPACITY 32768
+
+typedef struct {
+    int min_exp;                 /* Inclusive max-tile exponent threshold (0, 12=4096, 13=8192, 14=16384) */
+    int num_tuples;
+    int backoff_split;
+    int max_exp;
+    float *const *tables;        /* Pointer array of length num_tuples */
+    const int *tuple_lens;       /* Length num_tuples */
+    const uint8_t *sym_shifts;   /* Flattened [num_tuples][8][6] */
+} NTupleStageC;
 
 static uint16_t g_row_left[65536];
 static uint16_t g_row_right[65536];
@@ -641,7 +657,7 @@ EXPORT int train_ntuple_batch_c(
     return num_episodes;
 }
 
-#define EMAX_TT_BITS 18
+#define EMAX_TT_BITS 19
 #define EMAX_TT_SIZE (1u << EMAX_TT_BITS)
 #define EMAX_TT_MASK (EMAX_TT_SIZE - 1u)
 
@@ -651,13 +667,33 @@ typedef struct {
     uint32_t gen;
     uint8_t rem_depth;
     uint8_t is_max;
+    uint8_t cprob_q;
+    uint8_t is_exact;
 } EmaxTTEntry;
 
 static EmaxTTEntry g_emax_tt[EMAX_TT_SIZE];
 static uint32_t g_emax_tt_gen = 1u;
 
-static inline uint32_t emax_tt_index(uint64_t bb, int rem_depth, int is_max) {
-    uint64_t h = bb ^ ((uint64_t)((rem_depth << 1) | (is_max & 1)) * 0x9E3779B97F4A7C15ULL);
+static inline uint8_t quantize_cprob(double cprob, double cprob_thresh) {
+    if (cprob_thresh <= 0.0) {
+        return 0u;
+    }
+    if (cprob < cprob_thresh) {
+        return 1u;
+    }
+    double ratio = cprob / cprob_thresh;
+    int q = 2 + (int)(log2(ratio) * 8.0);
+    if (q < 2) {
+        q = 2;
+    } else if (q > 255) {
+        q = 255;
+    }
+    return (uint8_t)q;
+}
+
+static inline uint32_t emax_tt_index(uint64_t bb, int rem_depth, int is_max, uint8_t cprob_q) {
+    uint64_t tag = ((uint64_t)cprob_q << 8) | (uint64_t)((rem_depth << 1) | (is_max & 1));
+    uint64_t h = bb ^ (tag * 0x9E3779B97F4A7C15ULL);
     h ^= h >> 30;
     h *= 0xBF58476D1CE4E5B9ULL;
     h ^= h >> 27;
@@ -698,6 +734,50 @@ static inline int top_two_exp_bb(uint64_t bb, int *out_second_exp) {
     return max1;
 }
 
+static inline int validate_stage_array(int num_stages, const NTupleStageC *stages) {
+    if (num_stages <= 0 || num_stages > MAX_EVAL_STAGES || stages == NULL) {
+        return 0;
+    }
+    for (int s = 0; s < num_stages; ++s) {
+        if (!validate_tuple_config(stages[s].num_tuples, stages[s].max_exp, stages[s].tuple_lens)) {
+            return 0;
+        }
+        if (stages[s].tables == NULL || stages[s].sym_shifts == NULL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int max_exp_bb_fast(uint64_t bb) {
+    int mx = 0;
+    for (int i = 0; i < 16; ++i) {
+        int e = (int)(bb & 0xFULL);
+        if (e > mx) {
+            mx = e;
+        }
+        bb >>= 4;
+    }
+    return mx;
+}
+
+static inline const NTupleStageC *select_stage_c(
+    uint64_t bb,
+    int num_stages,
+    const NTupleStageC *stages
+) {
+    if (num_stages <= 1) {
+        return &stages[0];
+    }
+    const int mx = max_exp_bb_fast(bb);
+    for (int s = 0; s < num_stages; ++s) {
+        if (mx >= stages[s].min_exp) {
+            return &stages[s];
+        }
+    }
+    return &stages[num_stages - 1];
+}
+
 static inline double eval_leaf_internal(
     uint64_t bb,
     double corner_shaping,
@@ -720,6 +800,108 @@ static inline double eval_leaf_internal(
     return val;
 }
 
+static inline double eval_leaf_staged(
+    uint64_t bb,
+    double corner_shaping,
+    int num_stages,
+    const NTupleStageC *stages
+) {
+    const NTupleStageC *st = select_stage_c(bb, num_stages, stages);
+    return eval_leaf_internal(
+        bb,
+        corner_shaping,
+        st->num_tuples,
+        st->backoff_split,
+        st->max_exp,
+        st->tables,
+        st->tuple_lens,
+        st->sym_shifts
+    );
+}
+
+static inline double eval_max_1ply_leaf(
+    uint64_t bb,
+    double discount,
+    double corner_shaping,
+    int num_stages,
+    const NTupleStageC *stages
+) {
+    double best_val = -1e300;
+    int any_valid = 0;
+    for (int action = 0; action < 4; ++action) {
+        uint32_t rew = 0u;
+        uint64_t cand_bb = step_bb_internal(bb, action, &rew);
+        if (cand_bb != bb) {
+            any_valid = 1;
+            double leaf = eval_leaf_staged(cand_bb, corner_shaping, num_stages, stages);
+            double total = (double)rew + discount * leaf;
+            if (total > best_val) {
+                best_val = total;
+            }
+        }
+    }
+    return any_valid ? best_val : 0.0;
+}
+
+typedef struct {
+    uint64_t deadline_ticks;
+    int64_t node_budget;
+    int64_t nodes_visited;
+    int has_time_budget;
+    int aborted;
+} EmaxBudgetCtx;
+
+static inline uint64_t now_ticks_c(void) {
+#ifdef _WIN32
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return (uint64_t)li.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static inline uint64_t ticks_per_sec_c(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    return freq.QuadPart > 0 ? (uint64_t)freq.QuadPart : 1ULL;
+#else
+    return 1000000000ULL;
+#endif
+}
+
+static inline int emax_budget_expired(EmaxBudgetCtx *ctx) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    if (ctx->aborted) {
+        return 1;
+    }
+    ctx->nodes_visited += 1;
+    if (ctx->node_budget > 0 && ctx->nodes_visited > ctx->node_budget) {
+        ctx->aborted = 1;
+        return 1;
+    }
+    if (ctx->has_time_budget && (((ctx->nodes_visited - 1) & 63LL) == 0LL)) {
+        if (now_ticks_c() >= ctx->deadline_ticks) {
+            ctx->aborted = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void next_emax_tt_gen(void) {
+    g_emax_tt_gen += 1u;
+    if (g_emax_tt_gen == 0u) {
+        memset(g_emax_tt, 0, sizeof(g_emax_tt));
+        g_emax_tt_gen = 1u;
+    }
+}
+
 static double expectimax_rec(
     uint64_t bb,
     int rem_depth,
@@ -728,71 +910,113 @@ static double expectimax_rec(
     double cprob_thresh,
     double discount,
     double corner_shaping,
-    int num_tuples,
-    int backoff_split,
-    int max_exp,
-    float *const *tables,
-    const int *tuple_lens,
-    const uint8_t *sym_shifts,
-    int *out_exact
+    int num_stages,
+    const NTupleStageC *stages,
+    int *out_exact,
+    EmaxBudgetCtx *budget
 ) {
+    if (emax_budget_expired(budget)) {
+        *out_exact = 0;
+        return 0.0;
+    }
+
     if (rem_depth <= 0) {
         *out_exact = 1;
-        return eval_leaf_internal(
-            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
-        );
+        return eval_leaf_staged(bb, corner_shaping, num_stages, stages);
     }
 
     if (!is_max_node && cprob < cprob_thresh) {
         /* Chance node always receives a true afterstate; terminate rare subtrees cleanly. */
         *out_exact = 0;
-        return eval_leaf_internal(
-            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
-        );
+        return eval_leaf_staged(bb, corner_shaping, num_stages, stages);
     }
 
-    uint32_t slot = emax_tt_index(bb, rem_depth, is_max_node);
+    const uint8_t cprob_q = quantize_cprob(cprob, cprob_thresh);
+    uint32_t slot = emax_tt_index(bb, rem_depth, is_max_node, cprob_q);
     EmaxTTEntry *entry = &g_emax_tt[slot];
     if (entry->gen == g_emax_tt_gen
         && entry->bb == bb
         && entry->rem_depth == (uint8_t)rem_depth
-        && entry->is_max == (uint8_t)is_max_node) {
-        *out_exact = 1;
+        && entry->is_max == (uint8_t)is_max_node
+        && entry->cprob_q == cprob_q) {
+        *out_exact = (int)entry->is_exact;
         return entry->val;
     }
 
     if (is_max_node) {
-        double best_val = -1e300;
-        int any_valid = 0;
-        int all_exact = 1;
+        uint64_t cand_bbs[4];
+        uint32_t cand_rews[4];
+        double cand_scores[4];
+        int n_valid = 0;
+
         for (int action = 0; action < 4; ++action) {
             uint32_t rew = 0u;
             uint64_t cand_bb = step_bb_internal(bb, action, &rew);
             if (cand_bb != bb) {
-                any_valid = 1;
-                int child_exact = 1;
-                double child = expectimax_rec(
-                    cand_bb, rem_depth - 1, 0, cprob, cprob_thresh, discount, corner_shaping,
-                    num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &child_exact
-                );
-                all_exact &= child_exact;
-                double total = (double)rew + discount * child;
-                if (total > best_val) {
-                    best_val = total;
+                cand_bbs[n_valid] = cand_bb;
+                cand_rews[n_valid] = rew;
+                if (rem_depth >= 3) {
+                    cand_scores[n_valid] = (double)rew + discount * eval_leaf_staged(
+                        cand_bb, corner_shaping, num_stages, stages
+                    );
+                } else {
+                    cand_scores[n_valid] = (double)rew;
                 }
+                n_valid += 1;
             }
         }
-        double res = any_valid ? best_val : 0.0;
-        int exact = any_valid ? all_exact : 1;
-        if (exact) {
-            entry->bb = bb;
-            entry->val = res;
-            entry->gen = g_emax_tt_gen;
-            entry->rem_depth = (uint8_t)rem_depth;
-            entry->is_max = 1u;
+
+        if (n_valid == 0) {
+            *out_exact = 1;
+            return 0.0;
         }
-        *out_exact = exact;
-        return res;
+
+        /* 1-ply move ordering at rem_depth >= 3 so strongest branches populate TT first. */
+        if (rem_depth >= 3 && n_valid > 1) {
+            for (int i = 1; i < n_valid; ++i) {
+                uint64_t kb = cand_bbs[i];
+                uint32_t kr = cand_rews[i];
+                double ks = cand_scores[i];
+                int j = i - 1;
+                while (j >= 0 && cand_scores[j] < ks) {
+                    cand_bbs[j + 1] = cand_bbs[j];
+                    cand_rews[j + 1] = cand_rews[j];
+                    cand_scores[j + 1] = cand_scores[j];
+                    j -= 1;
+                }
+                cand_bbs[j + 1] = kb;
+                cand_rews[j + 1] = kr;
+                cand_scores[j + 1] = ks;
+            }
+        }
+
+        double best_val = -1e300;
+        int all_exact = 1;
+        for (int i = 0; i < n_valid; ++i) {
+            int child_exact = 1;
+            double child = expectimax_rec(
+                cand_bbs[i], rem_depth - 1, 0, cprob, cprob_thresh, discount, corner_shaping,
+                num_stages, stages, &child_exact, budget
+            );
+            if (budget != NULL && budget->aborted) {
+                *out_exact = 0;
+                return 0.0;
+            }
+            all_exact &= child_exact;
+            double total = (double)cand_rews[i] + discount * child;
+            if (total > best_val) {
+                best_val = total;
+            }
+        }
+        entry->bb = bb;
+        entry->val = best_val;
+        entry->gen = g_emax_tt_gen;
+        entry->rem_depth = (uint8_t)rem_depth;
+        entry->is_max = 1u;
+        entry->cprob_q = cprob_q;
+        entry->is_exact = (uint8_t)all_exact;
+        *out_exact = all_exact;
+        return best_val;
     }
 
     /* Chance node on afterstate: exact expectation over all empty cells (2 @ 0.9, 4 @ 0.1). */
@@ -806,14 +1030,14 @@ static double expectimax_rec(
     }
     if (n_empty == 0) {
         *out_exact = 1;
-        return eval_leaf_internal(
-            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
-        );
+        return eval_leaf_staged(bb, corner_shaping, num_stages, stages);
     }
 
     const double inv_n = 1.0 / (double)n_empty;
     const double p2 = cprob * (0.9 * inv_n);
     const double p4 = cprob * (0.1 * inv_n);
+    const int skip_rec_2 = (cprob_thresh > 0.0 && rem_depth >= 2 && p2 < cprob_thresh);
+    const int skip_rec_4 = (cprob_thresh > 0.0 && rem_depth >= 2 && p4 < cprob_thresh);
     double sum_expected = 0.0;
     int all_exact = 1;
 
@@ -821,52 +1045,81 @@ static double expectimax_rec(
         int ex2 = 1;
         int ex4 = 1;
         uint64_t bb2 = bb | (1ULL << shifts[i]);
-        double v2 = expectimax_rec(
-            bb2, rem_depth - 1, 1, p2, cprob_thresh, discount, corner_shaping,
-            num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex2
-        );
+        double v2;
+        if (skip_rec_2) {
+            v2 = eval_max_1ply_leaf(bb2, discount, corner_shaping, num_stages, stages);
+            ex2 = 0;
+        } else {
+            v2 = expectimax_rec(
+                bb2, rem_depth - 1, 1, p2, cprob_thresh, discount, corner_shaping,
+                num_stages, stages, &ex2, budget
+            );
+            if (budget != NULL && budget->aborted) {
+                *out_exact = 0;
+                return 0.0;
+            }
+        }
+
         uint64_t bb4 = bb | (2ULL << shifts[i]);
-        double v4 = expectimax_rec(
-            bb4, rem_depth - 1, 1, p4, cprob_thresh, discount, corner_shaping,
-            num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex4
-        );
+        double v4;
+        if (skip_rec_4) {
+            v4 = eval_max_1ply_leaf(bb4, discount, corner_shaping, num_stages, stages);
+            ex4 = 0;
+        } else {
+            v4 = expectimax_rec(
+                bb4, rem_depth - 1, 1, p4, cprob_thresh, discount, corner_shaping,
+                num_stages, stages, &ex4, budget
+            );
+            if (budget != NULL && budget->aborted) {
+                *out_exact = 0;
+                return 0.0;
+            }
+        }
         all_exact &= (ex2 & ex4);
         sum_expected += 0.9 * v2 + 0.1 * v4;
     }
 
     double res = sum_expected * inv_n;
-    if (all_exact) {
-        entry->bb = bb;
-        entry->val = res;
-        entry->gen = g_emax_tt_gen;
-        entry->rem_depth = (uint8_t)rem_depth;
-        entry->is_max = 0u;
-    }
+    entry->bb = bb;
+    entry->val = res;
+    entry->gen = g_emax_tt_gen;
+    entry->rem_depth = (uint8_t)rem_depth;
+    entry->is_max = 0u;
+    entry->cprob_q = cprob_q;
+    entry->is_exact = (uint8_t)all_exact;
     *out_exact = all_exact;
     return res;
 }
 
-EXPORT int expectimax_best_move_c(
+static inline void normalize_sorted_stages(
+    int num_stages,
+    const NTupleStageC *stages,
+    NTupleStageC *out_sorted
+) {
+    for (int s = 0; s < num_stages; ++s) {
+        out_sorted[s] = stages[s];
+    }
+    for (int i = 1; i < num_stages; ++i) {
+        NTupleStageC key = out_sorted[i];
+        int j = i - 1;
+        while (j >= 0 && out_sorted[j].min_exp < key.min_exp) {
+            out_sorted[j + 1] = out_sorted[j];
+            j -= 1;
+        }
+        out_sorted[j + 1] = key;
+    }
+}
+
+static inline int resolve_effective_depth_and_boost(
     uint64_t bb,
     int depth,
-    double discount,
-    uint32_t excluded_mask,
-    double corner_shaping,
+    int max_cap,
     int endgame_depth5,
     int endgame_16384,
-    int num_tuples,
-    int backoff_split,
-    int max_exp,
-    float *const *tables,
-    const int *tuple_lens,
-    const uint8_t *sym_shifts,
-    double *out_best_score
+    int *out_root_empty,
+    int *out_boost_16384
 ) {
-    ensure_tables_init();
-    if (!validate_tuple_config(num_tuples, max_exp, tuple_lens)) {
-        return -1;
-    }
-    int clamped_depth = depth < 1 ? 1 : (depth > 6 ? 6 : depth);
+    int clamped_depth = depth < 1 ? 1 : (depth > max_cap ? max_cap : depth);
     int root_empty = count_empty_bb(bb);
     int root_second_exp = 0;
     int root_max_exp = top_two_exp_bb(bb, &root_second_exp);
@@ -889,57 +1142,91 @@ EXPORT int expectimax_best_move_c(
             }
         }
     }
+    *out_root_empty = root_empty;
+    *out_boost_16384 = boost_16384_active;
+    return clamped_depth;
+}
+
+static inline double resolve_cprob_thresh(int clamped_depth, int root_empty, int boost_16384_active) {
+    if (clamped_depth == 3) {
+        return (root_empty <= 8) ? 0.0001 : 0.010;
+    }
+    if (clamped_depth == 4) {
+        if (root_empty <= 4) {
+            return 0.0010;
+        }
+        if (root_empty <= 6) {
+            return 0.0025;
+        }
+        if (root_empty <= 8) {
+            return 0.0060;
+        }
+        return 0.0150;
+    }
+    if (clamped_depth == 5) {
+        if (boost_16384_active) {
+            if (root_empty <= 4) {
+                return 0.0012;
+            }
+            if (root_empty == 5) {
+                return 0.0035;
+            }
+            return 0.0070;
+        }
+        if (root_empty <= 3) {
+            return 0.0020;
+        }
+        if (root_empty == 4) {
+            return 0.0040;
+        }
+        if (root_empty == 5) {
+            return 0.0080;
+        }
+        return 0.0150;
+    }
+    if (clamped_depth >= 6) {
+        if (root_empty <= 2) {
+            return 0.0012;
+        }
+        if (root_empty == 3) {
+            return 0.0025;
+        }
+        return 0.0060;
+    }
+    return 0.0;
+}
+
+EXPORT int expectimax_best_move_staged_c(
+    uint64_t bb,
+    int depth,
+    double discount,
+    uint32_t excluded_mask,
+    double corner_shaping,
+    int endgame_depth5,
+    int endgame_16384,
+    int num_stages,
+    const NTupleStageC *stages,
+    double *out_best_score
+) {
+    ensure_tables_init();
+    if (!validate_stage_array(num_stages, stages)) {
+        return -1;
+    }
+
+    NTupleStageC sorted_stages[MAX_EVAL_STAGES];
+    normalize_sorted_stages(num_stages, stages, sorted_stages);
+
+    int root_empty = 0;
+    int boost_16384_active = 0;
+    int clamped_depth = resolve_effective_depth_and_boost(
+        bb, depth, 6, endgame_depth5, endgame_16384, &root_empty, &boost_16384_active
+    );
     /* Every depth always terminates on a true afterstate (extra_plies is even: 0, 2, 4, 6, 8, 10). */
     int extra_plies = (clamped_depth - 1) * 2;
 
-    g_emax_tt_gen += 1u;
-    if (g_emax_tt_gen == 0u) {
-        memset(g_emax_tt, 0, sizeof(g_emax_tt));
-        g_emax_tt_gen = 1u;
-    }
+    next_emax_tt_gen();
 
-    double cprob_thresh = 0.0;
-    if (clamped_depth == 3) {
-        cprob_thresh = (root_empty <= 8) ? 0.0001 : 0.010;
-    } else if (clamped_depth == 4) {
-        if (root_empty <= 4) {
-            cprob_thresh = 0.0010;
-        } else if (root_empty <= 6) {
-            cprob_thresh = 0.0025;
-        } else if (root_empty <= 8) {
-            cprob_thresh = 0.0060;
-        } else {
-            cprob_thresh = 0.0150;
-        }
-    } else if (clamped_depth == 5) {
-        if (boost_16384_active) {
-            if (root_empty <= 4) {
-                cprob_thresh = 0.0012;
-            } else if (root_empty == 5) {
-                cprob_thresh = 0.0035;
-            } else {
-                cprob_thresh = 0.0070;
-            }
-        } else {
-            if (root_empty <= 3) {
-                cprob_thresh = 0.0020;
-            } else if (root_empty == 4) {
-                cprob_thresh = 0.0040;
-            } else if (root_empty == 5) {
-                cprob_thresh = 0.0080;
-            } else {
-                cprob_thresh = 0.0150;
-            }
-        }
-    } else if (clamped_depth >= 6) {
-        if (root_empty <= 2) {
-            cprob_thresh = 0.0012;
-        } else if (root_empty == 3) {
-            cprob_thresh = 0.0025;
-        } else {
-            cprob_thresh = 0.0060;
-        }
-    }
+    double cprob_thresh = resolve_cprob_thresh(clamped_depth, root_empty, boost_16384_active);
 
     int best_action = -1;
     double best_val = -1e300;
@@ -953,7 +1240,7 @@ EXPORT int expectimax_best_move_c(
             int unused_exact = 1;
             double future = expectimax_rec(
                 after_bb, extra_plies, 0, 1.0, cprob_thresh, discount, corner_shaping,
-                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &unused_exact
+                num_stages, sorted_stages, &unused_exact, NULL
             );
             double total = (double)rew + discount * future;
             if (total > best_val) {
@@ -966,4 +1253,251 @@ EXPORT int expectimax_best_move_c(
         *out_best_score = best_action >= 0 ? best_val : 0.0;
     }
     return best_action;
+}
+
+EXPORT int expectimax_best_move_staged_budget_c(
+    uint64_t bb,
+    int depth,
+    double discount,
+    uint32_t excluded_mask,
+    double corner_shaping,
+    int endgame_depth5,
+    int endgame_16384,
+    int num_stages,
+    const NTupleStageC *stages,
+    double time_budget_ms,
+    int64_t node_budget,
+    double *out_best_score,
+    int *out_depth_reached
+) {
+    ensure_tables_init();
+    if (!validate_stage_array(num_stages, stages)) {
+        if (out_depth_reached != NULL) {
+            *out_depth_reached = 0;
+        }
+        return -1;
+    }
+
+    /* Fall back cleanly to fixed-depth staged Expectimax when no budget is set. */
+    if (time_budget_ms <= 0.0 && node_budget <= 0LL) {
+        int unused_empty = 0;
+        int unused_boost = 0;
+        int eff_depth = resolve_effective_depth_and_boost(
+            bb, depth, 6, endgame_depth5, endgame_16384, &unused_empty, &unused_boost
+        );
+        int action = expectimax_best_move_staged_c(
+            bb, depth, discount, excluded_mask, corner_shaping,
+            endgame_depth5, endgame_16384, num_stages, stages, out_best_score
+        );
+        if (out_depth_reached != NULL) {
+            *out_depth_reached = action >= 0 ? eff_depth : 0;
+        }
+        return action;
+    }
+
+    const uint64_t start_ticks = now_ticks_c();
+
+    NTupleStageC sorted_stages[MAX_EVAL_STAGES];
+    normalize_sorted_stages(num_stages, stages, sorted_stages);
+
+    int root_empty = 0;
+    int boost_16384_active = 0;
+    int max_depth = resolve_effective_depth_and_boost(
+        bb, depth, 8, endgame_depth5, endgame_16384, &root_empty, &boost_16384_active
+    );
+
+    int root_actions[4];
+    uint64_t root_after[4];
+    uint32_t root_rews[4];
+    double root_scores[4];
+    int n_root = 0;
+
+    for (int action = 0; action < 4; ++action) {
+        if ((excluded_mask & (1u << action)) != 0u) {
+            continue;
+        }
+        uint32_t rew = 0u;
+        uint64_t after_bb = step_bb_internal(bb, action, &rew);
+        if (after_bb != bb) {
+            double leaf = eval_leaf_staged(after_bb, corner_shaping, num_stages, sorted_stages);
+            root_actions[n_root] = action;
+            root_after[n_root] = after_bb;
+            root_rews[n_root] = rew;
+            root_scores[n_root] = (double)rew + discount * leaf;
+            n_root += 1;
+        }
+    }
+
+    if (n_root == 0) {
+        if (out_best_score != NULL) {
+            *out_best_score = 0.0;
+        }
+        if (out_depth_reached != NULL) {
+            *out_depth_reached = 0;
+        }
+        return -1;
+    }
+
+    /* Sort root candidates descending by 1-ply score for d=1 seed and d=2 ordering. */
+    for (int i = 1; i < n_root; ++i) {
+        int ka = root_actions[i];
+        uint64_t kb = root_after[i];
+        uint32_t kr = root_rews[i];
+        double ks = root_scores[i];
+        int j = i - 1;
+        while (j >= 0 && root_scores[j] < ks) {
+            root_actions[j + 1] = root_actions[j];
+            root_after[j + 1] = root_after[j];
+            root_rews[j + 1] = root_rews[j];
+            root_scores[j + 1] = root_scores[j];
+            j -= 1;
+        }
+        root_actions[j + 1] = ka;
+        root_after[j + 1] = kb;
+        root_rews[j + 1] = kr;
+        root_scores[j + 1] = ks;
+    }
+
+    int best_action = root_actions[0];
+    double best_val = root_scores[0];
+    int best_depth = 1;
+
+    if (max_depth > 1 && n_root >= 1) {
+        EmaxBudgetCtx ctx;
+        ctx.node_budget = node_budget > 0LL ? node_budget : 0LL;
+        ctx.nodes_visited = 0LL;
+        ctx.has_time_budget = time_budget_ms > 0.0 ? 1 : 0;
+        ctx.aborted = 0;
+        if (ctx.has_time_budget) {
+            double delta_d = (time_budget_ms / 1000.0) * (double)ticks_per_sec_c();
+            uint64_t delta_ticks = delta_d >= 1.0 ? (uint64_t)delta_d : 1ULL;
+            ctx.deadline_ticks = start_ticks + delta_ticks;
+        } else {
+            ctx.deadline_ticks = 0ULL;
+        }
+
+        for (int d = 2; d <= max_depth; ++d) {
+            if (ctx.has_time_budget && now_ticks_c() >= ctx.deadline_ticks) {
+                break;
+            }
+            if (ctx.node_budget > 0LL && ctx.nodes_visited >= ctx.node_budget) {
+                break;
+            }
+
+            /* Isolate TT across depths since cprob_thresh and subtree exactness vary by depth. */
+            next_emax_tt_gen();
+
+            const int extra_plies = (d - 1) * 2;
+            const double cprob_thresh = resolve_cprob_thresh(d, root_empty, boost_16384_active);
+            int d_best_action = -1;
+            double d_best_val = -1e300;
+            double d_scores[4];
+            int d_complete = 1;
+
+            for (int i = 0; i < n_root; ++i) {
+                if (ctx.has_time_budget && now_ticks_c() >= ctx.deadline_ticks) {
+                    ctx.aborted = 1;
+                    d_complete = 0;
+                    break;
+                }
+                if (ctx.node_budget > 0LL && ctx.nodes_visited >= ctx.node_budget) {
+                    ctx.aborted = 1;
+                    d_complete = 0;
+                    break;
+                }
+                int unused_exact = 1;
+                double future = expectimax_rec(
+                    root_after[i], extra_plies, 0, 1.0, cprob_thresh,
+                    discount, corner_shaping, num_stages, sorted_stages,
+                    &unused_exact, &ctx
+                );
+                if (ctx.aborted) {
+                    d_complete = 0;
+                    break;
+                }
+                double total = (double)root_rews[i] + discount * future;
+                d_scores[i] = total;
+                if (total > d_best_val) {
+                    d_best_val = total;
+                    d_best_action = root_actions[i];
+                }
+            }
+
+            if (!d_complete) {
+                break;
+            }
+
+            best_action = d_best_action;
+            best_val = d_best_val;
+            best_depth = d;
+            for (int i = 0; i < n_root; ++i) {
+                root_scores[i] = d_scores[i];
+            }
+            /* Reuse completed depth's scores so next depth explores best root moves first. */
+            for (int i = 1; i < n_root; ++i) {
+                int ka = root_actions[i];
+                uint64_t kb = root_after[i];
+                uint32_t kr = root_rews[i];
+                double ks = root_scores[i];
+                int j = i - 1;
+                while (j >= 0 && root_scores[j] < ks) {
+                    root_actions[j + 1] = root_actions[j];
+                    root_after[j + 1] = root_after[j];
+                    root_rews[j + 1] = root_rews[j];
+                    root_scores[j + 1] = root_scores[j];
+                    j -= 1;
+                }
+                root_actions[j + 1] = ka;
+                root_after[j + 1] = kb;
+                root_rews[j + 1] = kr;
+                root_scores[j + 1] = ks;
+            }
+        }
+    }
+
+    if (out_best_score != NULL) {
+        *out_best_score = best_val;
+    }
+    if (out_depth_reached != NULL) {
+        *out_depth_reached = best_depth;
+    }
+    return best_action;
+}
+
+EXPORT int expectimax_best_move_c(
+    uint64_t bb,
+    int depth,
+    double discount,
+    uint32_t excluded_mask,
+    double corner_shaping,
+    int endgame_depth5,
+    int endgame_16384,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts,
+    double *out_best_score
+) {
+    NTupleStageC single_stage;
+    single_stage.min_exp = 0;
+    single_stage.num_tuples = num_tuples;
+    single_stage.backoff_split = backoff_split;
+    single_stage.max_exp = max_exp;
+    single_stage.tables = tables;
+    single_stage.tuple_lens = tuple_lens;
+    single_stage.sym_shifts = sym_shifts;
+    return expectimax_best_move_staged_c(
+        bb,
+        depth,
+        discount,
+        excluded_mask,
+        corner_shaping,
+        endgame_depth5,
+        endgame_16384,
+        1,
+        &single_stage,
+        out_best_score
+    );
 }
