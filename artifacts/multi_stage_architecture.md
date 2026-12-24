@@ -41,4 +41,8 @@ Each stage remains a standard `NTupleTDEvaluator` `.npz` + `.json` file (`table_
 1. **Base `<4096` stage:** Keep `2m5` frozen (already achieves `100% >= 4096` across 20-game and 50-game benchmarks).
 2. **`4096` stage (`4096 <= max_tile < 8192`):** Collect `4096+2048` starting bitboards (analogous to `scripts/collect_endgame_states.py`), fine-tune a copy of `2m5` with `--target-depth 2` or `3` and low LR (`0.0005 -> 0.0002`), terminating or locking updates once `8192` is reached (or via `4096`-stage linked routing).
 3. **`8192+` stage (`max_tile >= 8192`):** Fine-tune a copy of `2m5` on `models/endgame_8k_states.npy` (and `>=16384` states) with `--target-depth 2/3`.
-4. **C-level enhancement (future PR):** Pass base + stage table pointers into `expectimax_best_move_c` so Expectimax leaf nodes that cross a tile threshold (`2048+2048 -> 4096` or `4096+4096 -> 8192`) evaluate the child leaf using the destination stage's tables instead of the root stage's tables.
+4. **C-level enhancement (`f3778bc` landed):** `expectimax_best_move_staged_c` routes base + stage table pointers directly inside Expectimax leaf evaluation with `<1%` overhead (`+0.54%` at `e=2`, `+0.92%` at `e=3`).
+5. **Empirical `>= 8192` mixed-replay candidates (by seed & regime):**
+   - `2m5` baseline: `seed=100` 20g `d=4` `0/20` (`65.36 moves/s`); `seed=200` 50g `d=5` `2/50` (`conv_8k_to_16k=5.26%`, `31.82 moves/s`).
+   - `staged_replay` (29k replay buffer): `seed=100` 20g `d=4` `1/20` (`conv_8k_to_16k=6.67%`).
+   - `staged_r48k` (48k replay buffer): `seed=100` 20g `d=4` `2/20` (`conv_8k_to_16k=13.33%`); `seed=200` 50g `d=5` `3/50` (`conv_8k_to_16k=7.89%`, `40.12 moves/s`, with throughput primarily from `perf/c-expectimax-tt-ordering` `2708056` and `<1%` overhead from `f3778bc`). `2m5` remains the default baseline.
