@@ -36,6 +36,20 @@ _C_UINT32_P = ctypes.POINTER(ctypes.c_uint32)
 _C_DOUBLE_P = ctypes.POINTER(ctypes.c_double)
 
 
+class NTupleStageC(ctypes.Structure):
+    """C descriptor mirroring NTupleStageC in src/c_ntuple_td.c."""
+
+    _fields_ = [
+        ("min_exp", ctypes.c_int),
+        ("num_tuples", ctypes.c_int),
+        ("backoff_split", ctypes.c_int),
+        ("max_exp", ctypes.c_int),
+        ("tables", _C_FLOAT_PP),
+        ("tuple_lens", _C_INT_P),
+        ("sym_shifts", _C_UINT8_P),
+    ]
+
+
 def _load_c_backend(dll_path: Path = DEFAULT_C_DLL_PATH) -> ctypes.CDLL | None:
     """Load the compiled C N-tuple TD DLL via ctypes if present, else return None."""
     if not dll_path.exists():
@@ -112,6 +126,21 @@ def _load_c_backend(dll_path: Path = DEFAULT_C_DLL_PATH) -> ctypes.CDLL | None:
             _C_DOUBLE_P,
         ]
         lib.expectimax_best_move_c.restype = ctypes.c_int
+
+        if hasattr(lib, "expectimax_best_move_staged_c"):
+            lib.expectimax_best_move_staged_c.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_uint32,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(NTupleStageC),
+                _C_DOUBLE_P,
+            ]
+            lib.expectimax_best_move_staged_c.restype = ctypes.c_int
 
         lib.init_tables_c()
         return lib
@@ -349,6 +378,7 @@ class NTupleTDEvaluator:
             self._stages[0][1] if self._stages else None
         )
         self._endgame_min_exp: int = self._stages[0][0] if self._stages else 0
+        self._init_c_stages()
 
     @property
     def memory_bytes(self) -> int:
@@ -368,6 +398,36 @@ class NTupleTDEvaluator:
                     shifts_arr[t_idx, s_idx, k_idx] = int(sh)
         self._c_sym_shifts_arr = np.ascontiguousarray(shifts_arr, dtype=np.uint8)
         self._c_sym_shifts_ptr = self._c_sym_shifts_arr.ctypes.data_as(_C_UINT8_P)
+
+    def _build_c_stage_struct(self, min_exp: int) -> NTupleStageC:
+        return NTupleStageC(
+            min_exp=int(min_exp),
+            num_tuples=len(self.tuples),
+            backoff_split=self.backoff_split,
+            max_exp=self.max_exp,
+            tables=self._c_table_ptrs,
+            tuple_lens=self._c_tuple_lens,
+            sym_shifts=self._c_sym_shifts_ptr,
+        )
+
+    def _init_c_stages(self) -> None:
+        self._c_stages_arr: Any = None
+        self._c_stage_count: int = 0
+        if not self._stages or not self.using_c_backend:
+            return
+        for _, stage_ev in self._stages:
+            if not stage_ev.using_c_backend:
+                return
+        stage_structs = [
+            stage_ev._build_c_stage_struct(min_exp) for min_exp, stage_ev in self._stages
+        ]
+        if all(min_exp > 0 for min_exp, _ in self._stages):
+            stage_structs.append(self._build_c_stage_struct(0))
+        if len(stage_structs) > 4:
+            return
+        arr_type = NTupleStageC * len(stage_structs)
+        self._c_stages_arr = arr_type(*stage_structs)
+        self._c_stage_count = len(stage_structs)
 
     @property
     def using_c_backend(self) -> bool:
@@ -471,9 +531,17 @@ class NTupleTDEvaluator:
         endgame_16384: bool = False,
     ) -> tuple[int, float]:
         """Select best valid move via C afterstate Expectimax (depth 1..6) with Python fallback."""
-        target_ev = self._resolve_active_evaluator(bb)
-        if target_ev is not self:
-            return target_ev.select_best_move_bitboard(
+        use_staged_c = bool(
+            self._stages
+            and self._c_stages_arr is not None
+            and self._c_stage_count > 0
+            and self.using_c_backend
+            and _C_LIB is not None
+            and hasattr(_C_LIB, "expectimax_best_move_staged_c")
+        )
+        root_ev = self._resolve_active_evaluator(bb)
+        if not use_staged_c and root_ev is not self:
+            return root_ev.select_best_move_bitboard(
                 bb,
                 depth=depth,
                 discount=discount,
@@ -489,10 +557,11 @@ class NTupleTDEvaluator:
                 if 0 <= int(act) < 4:
                     excluded_mask |= 1 << int(act)
 
+        param_ev = root_ev if use_staged_c else self
         eff_discount = (
             float(discount)
             if discount is not None
-            else float(self.metadata.get("gamma", 0.99))
+            else float(param_ev.metadata.get("gamma", 0.99))
         )
         eff_corner_shaping = (
             0.0
@@ -500,9 +569,27 @@ class NTupleTDEvaluator:
             else (
                 float(corner_shaping)
                 if corner_shaping is not None
-                else self.default_deshape_weight
+                else param_ev.default_deshape_weight
             )
         )
+
+        if use_staged_c and _C_LIB is not None:
+            best_score = ctypes.c_double(0.0)
+            action = int(
+                _C_LIB.expectimax_best_move_staged_c(
+                    ctypes.c_uint64(bb),
+                    int(depth),
+                    eff_discount,
+                    ctypes.c_uint32(excluded_mask),
+                    float(eff_corner_shaping),
+                    1 if endgame_depth5 else 0,
+                    1 if endgame_16384 else 0,
+                    self._c_stage_count,
+                    self._c_stages_arr,
+                    ctypes.byref(best_score),
+                )
+            )
+            return action, float(best_score.value)
 
         if self.using_c_backend and _C_LIB is not None:
             best_score = ctypes.c_double(0.0)
@@ -896,6 +983,7 @@ def train_ntuple_td(
     use_c: bool = True,
     chunk_size: int | None = None,
     initial_states: Path | Sequence[int] | np.ndarray | None = None,
+    replay_ratio: float = 1.0,
     target_depth: int = 1,
 ) -> dict[str, Any]:
     """Train an NTupleTDEvaluator via fast C DLL (or pure-Python fallback) self-play."""
@@ -927,6 +1015,7 @@ def train_ntuple_td(
     eff_target_depth = int(target_depth)
     if eff_target_depth < 1:
         raise ValueError(f"target_depth must be >= 1; got {eff_target_depth}.")
+    eff_replay_ratio = min(1.0, max(0.0, float(replay_ratio)))
     lr_start = float(lr)
     lr_final = lr_start if lr_end is None else float(lr_end)
     scores: list[int] = []
@@ -1048,7 +1137,9 @@ def train_ntuple_td(
             else max(1, min(25, total_eps // 4 or 1))
         )
         for ep in range(total_eps):
-            if initial_pool is not None:
+            if initial_pool is not None and (
+                eff_replay_ratio >= 1.0 or float(rng.random()) < eff_replay_ratio
+            ):
                 bb = int(initial_pool[int(rng.integers(0, int(initial_pool.size)))])
             else:
                 bb = _random_initial_bitboard(rng)
@@ -1192,6 +1283,7 @@ def train_ntuple_td(
         active.metadata["initial_states"] = initial_states_label
     if initial_pool is not None:
         active.metadata["initial_states_count"] = int(initial_pool.size)
+        active.metadata["replay_ratio"] = eff_replay_ratio
     history.append(
         {
             "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -1293,6 +1385,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional .npy file of uint64 bitboards to sample episode starting states from.",
     )
     parser.add_argument(
+        "--replay-ratio",
+        type=float,
+        default=1.0,
+        help="Fraction (0..1) of episodes initialized from --initial-states (remainder start from fresh boards).",
+    )
+    parser.add_argument(
         "--target-depth",
         type=int,
         default=1,
@@ -1325,5 +1423,6 @@ if __name__ == "__main__":
         layout=resolved_layout,
         use_c=not args.no_c,
         initial_states=args.initial_states,
+        replay_ratio=args.replay_ratio,
         target_depth=args.target_depth,
     )
