@@ -983,6 +983,7 @@ def train_ntuple_td(
     use_c: bool = True,
     chunk_size: int | None = None,
     initial_states: Path | Sequence[int] | np.ndarray | None = None,
+    replay_ratio: float = 1.0,
     target_depth: int = 1,
 ) -> dict[str, Any]:
     """Train an NTupleTDEvaluator via fast C DLL (or pure-Python fallback) self-play."""
@@ -1014,6 +1015,7 @@ def train_ntuple_td(
     eff_target_depth = int(target_depth)
     if eff_target_depth < 1:
         raise ValueError(f"target_depth must be >= 1; got {eff_target_depth}.")
+    eff_replay_ratio = min(1.0, max(0.0, float(replay_ratio)))
     lr_start = float(lr)
     lr_final = lr_start if lr_end is None else float(lr_end)
     scores: list[int] = []
@@ -1135,7 +1137,9 @@ def train_ntuple_td(
             else max(1, min(25, total_eps // 4 or 1))
         )
         for ep in range(total_eps):
-            if initial_pool is not None:
+            if initial_pool is not None and (
+                eff_replay_ratio >= 1.0 or float(rng.random()) < eff_replay_ratio
+            ):
                 bb = int(initial_pool[int(rng.integers(0, int(initial_pool.size)))])
             else:
                 bb = _random_initial_bitboard(rng)
@@ -1279,6 +1283,7 @@ def train_ntuple_td(
         active.metadata["initial_states"] = initial_states_label
     if initial_pool is not None:
         active.metadata["initial_states_count"] = int(initial_pool.size)
+        active.metadata["replay_ratio"] = eff_replay_ratio
     history.append(
         {
             "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -1380,6 +1385,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional .npy file of uint64 bitboards to sample episode starting states from.",
     )
     parser.add_argument(
+        "--replay-ratio",
+        type=float,
+        default=1.0,
+        help="Fraction (0..1) of episodes initialized from --initial-states (remainder start from fresh boards).",
+    )
+    parser.add_argument(
         "--target-depth",
         type=int,
         default=1,
@@ -1412,5 +1423,6 @@ if __name__ == "__main__":
         layout=resolved_layout,
         use_c=not args.no_c,
         initial_states=args.initial_states,
+        replay_ratio=args.replay_ratio,
         target_depth=args.target_depth,
     )
