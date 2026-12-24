@@ -20,7 +20,18 @@
 #define MAX_BITBOARD_EXP 15
 #define MAX_TUPLES 16
 #define MAX_TUPLE_LEN 6
+#define MAX_EVAL_STAGES 4
 #define TRAJ_CAPACITY 32768
+
+typedef struct {
+    int min_exp;                 /* Inclusive max-tile exponent threshold (0, 12=4096, 13=8192, 14=16384) */
+    int num_tuples;
+    int backoff_split;
+    int max_exp;
+    float *const *tables;        /* Pointer array of length num_tuples */
+    const int *tuple_lens;       /* Length num_tuples */
+    const uint8_t *sym_shifts;   /* Flattened [num_tuples][8][6] */
+} NTupleStageC;
 
 static uint16_t g_row_left[65536];
 static uint16_t g_row_right[65536];
@@ -718,6 +729,50 @@ static inline int top_two_exp_bb(uint64_t bb, int *out_second_exp) {
     return max1;
 }
 
+static inline int validate_stage_array(int num_stages, const NTupleStageC *stages) {
+    if (num_stages <= 0 || num_stages > MAX_EVAL_STAGES || stages == NULL) {
+        return 0;
+    }
+    for (int s = 0; s < num_stages; ++s) {
+        if (!validate_tuple_config(stages[s].num_tuples, stages[s].max_exp, stages[s].tuple_lens)) {
+            return 0;
+        }
+        if (stages[s].tables == NULL || stages[s].sym_shifts == NULL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int max_exp_bb_fast(uint64_t bb) {
+    int mx = 0;
+    for (int i = 0; i < 16; ++i) {
+        int e = (int)(bb & 0xFULL);
+        if (e > mx) {
+            mx = e;
+        }
+        bb >>= 4;
+    }
+    return mx;
+}
+
+static inline const NTupleStageC *select_stage_c(
+    uint64_t bb,
+    int num_stages,
+    const NTupleStageC *stages
+) {
+    if (num_stages <= 1) {
+        return &stages[0];
+    }
+    const int mx = max_exp_bb_fast(bb);
+    for (int s = 0; s < num_stages; ++s) {
+        if (mx >= stages[s].min_exp) {
+            return &stages[s];
+        }
+    }
+    return &stages[num_stages - 1];
+}
+
 static inline double eval_leaf_internal(
     uint64_t bb,
     double corner_shaping,
@@ -740,16 +795,31 @@ static inline double eval_leaf_internal(
     return val;
 }
 
+static inline double eval_leaf_staged(
+    uint64_t bb,
+    double corner_shaping,
+    int num_stages,
+    const NTupleStageC *stages
+) {
+    const NTupleStageC *st = select_stage_c(bb, num_stages, stages);
+    return eval_leaf_internal(
+        bb,
+        corner_shaping,
+        st->num_tuples,
+        st->backoff_split,
+        st->max_exp,
+        st->tables,
+        st->tuple_lens,
+        st->sym_shifts
+    );
+}
+
 static inline double eval_max_1ply_leaf(
     uint64_t bb,
     double discount,
     double corner_shaping,
-    int num_tuples,
-    int backoff_split,
-    int max_exp,
-    float *const *tables,
-    const int *tuple_lens,
-    const uint8_t *sym_shifts
+    int num_stages,
+    const NTupleStageC *stages
 ) {
     double best_val = -1e300;
     int any_valid = 0;
@@ -758,9 +828,7 @@ static inline double eval_max_1ply_leaf(
         uint64_t cand_bb = step_bb_internal(bb, action, &rew);
         if (cand_bb != bb) {
             any_valid = 1;
-            double leaf = eval_leaf_internal(
-                cand_bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
-            );
+            double leaf = eval_leaf_staged(cand_bb, corner_shaping, num_stages, stages);
             double total = (double)rew + discount * leaf;
             if (total > best_val) {
                 best_val = total;
@@ -778,27 +846,19 @@ static double expectimax_rec(
     double cprob_thresh,
     double discount,
     double corner_shaping,
-    int num_tuples,
-    int backoff_split,
-    int max_exp,
-    float *const *tables,
-    const int *tuple_lens,
-    const uint8_t *sym_shifts,
+    int num_stages,
+    const NTupleStageC *stages,
     int *out_exact
 ) {
     if (rem_depth <= 0) {
         *out_exact = 1;
-        return eval_leaf_internal(
-            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
-        );
+        return eval_leaf_staged(bb, corner_shaping, num_stages, stages);
     }
 
     if (!is_max_node && cprob < cprob_thresh) {
         /* Chance node always receives a true afterstate; terminate rare subtrees cleanly. */
         *out_exact = 0;
-        return eval_leaf_internal(
-            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
-        );
+        return eval_leaf_staged(bb, corner_shaping, num_stages, stages);
     }
 
     const uint8_t cprob_q = quantize_cprob(cprob, cprob_thresh);
@@ -826,9 +886,8 @@ static double expectimax_rec(
                 cand_bbs[n_valid] = cand_bb;
                 cand_rews[n_valid] = rew;
                 if (rem_depth >= 3) {
-                    cand_scores[n_valid] = (double)rew + discount * eval_leaf_internal(
-                        cand_bb, corner_shaping, num_tuples, backoff_split, max_exp,
-                        tables, tuple_lens, sym_shifts
+                    cand_scores[n_valid] = (double)rew + discount * eval_leaf_staged(
+                        cand_bb, corner_shaping, num_stages, stages
                     );
                 } else {
                     cand_scores[n_valid] = (double)rew;
@@ -867,7 +926,7 @@ static double expectimax_rec(
             int child_exact = 1;
             double child = expectimax_rec(
                 cand_bbs[i], rem_depth - 1, 0, cprob, cprob_thresh, discount, corner_shaping,
-                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &child_exact
+                num_stages, stages, &child_exact
             );
             all_exact &= child_exact;
             double total = (double)cand_rews[i] + discount * child;
@@ -897,9 +956,7 @@ static double expectimax_rec(
     }
     if (n_empty == 0) {
         *out_exact = 1;
-        return eval_leaf_internal(
-            bb, corner_shaping, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts
-        );
+        return eval_leaf_staged(bb, corner_shaping, num_stages, stages);
     }
 
     const double inv_n = 1.0 / (double)n_empty;
@@ -916,30 +973,24 @@ static double expectimax_rec(
         uint64_t bb2 = bb | (1ULL << shifts[i]);
         double v2;
         if (skip_rec_2) {
-            v2 = eval_max_1ply_leaf(
-                bb2, discount, corner_shaping, num_tuples, backoff_split, max_exp,
-                tables, tuple_lens, sym_shifts
-            );
+            v2 = eval_max_1ply_leaf(bb2, discount, corner_shaping, num_stages, stages);
             ex2 = 0;
         } else {
             v2 = expectimax_rec(
                 bb2, rem_depth - 1, 1, p2, cprob_thresh, discount, corner_shaping,
-                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex2
+                num_stages, stages, &ex2
             );
         }
 
         uint64_t bb4 = bb | (2ULL << shifts[i]);
         double v4;
         if (skip_rec_4) {
-            v4 = eval_max_1ply_leaf(
-                bb4, discount, corner_shaping, num_tuples, backoff_split, max_exp,
-                tables, tuple_lens, sym_shifts
-            );
+            v4 = eval_max_1ply_leaf(bb4, discount, corner_shaping, num_stages, stages);
             ex4 = 0;
         } else {
             v4 = expectimax_rec(
                 bb4, rem_depth - 1, 1, p4, cprob_thresh, discount, corner_shaping,
-                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &ex4
+                num_stages, stages, &ex4
             );
         }
         all_exact &= (ex2 & ex4);
@@ -958,7 +1009,7 @@ static double expectimax_rec(
     return res;
 }
 
-EXPORT int expectimax_best_move_c(
+EXPORT int expectimax_best_move_staged_c(
     uint64_t bb,
     int depth,
     double discount,
@@ -966,18 +1017,29 @@ EXPORT int expectimax_best_move_c(
     double corner_shaping,
     int endgame_depth5,
     int endgame_16384,
-    int num_tuples,
-    int backoff_split,
-    int max_exp,
-    float *const *tables,
-    const int *tuple_lens,
-    const uint8_t *sym_shifts,
+    int num_stages,
+    const NTupleStageC *stages,
     double *out_best_score
 ) {
     ensure_tables_init();
-    if (!validate_tuple_config(num_tuples, max_exp, tuple_lens)) {
+    if (!validate_stage_array(num_stages, stages)) {
         return -1;
     }
+
+    NTupleStageC sorted_stages[MAX_EVAL_STAGES];
+    for (int s = 0; s < num_stages; ++s) {
+        sorted_stages[s] = stages[s];
+    }
+    for (int i = 1; i < num_stages; ++i) {
+        NTupleStageC key = sorted_stages[i];
+        int j = i - 1;
+        while (j >= 0 && sorted_stages[j].min_exp < key.min_exp) {
+            sorted_stages[j + 1] = sorted_stages[j];
+            j -= 1;
+        }
+        sorted_stages[j + 1] = key;
+    }
+
     int clamped_depth = depth < 1 ? 1 : (depth > 6 ? 6 : depth);
     int root_empty = count_empty_bb(bb);
     int root_second_exp = 0;
@@ -1065,7 +1127,7 @@ EXPORT int expectimax_best_move_c(
             int unused_exact = 1;
             double future = expectimax_rec(
                 after_bb, extra_plies, 0, 1.0, cprob_thresh, discount, corner_shaping,
-                num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts, &unused_exact
+                num_stages, sorted_stages, &unused_exact
             );
             double total = (double)rew + discount * future;
             if (total > best_val) {
@@ -1078,4 +1140,42 @@ EXPORT int expectimax_best_move_c(
         *out_best_score = best_action >= 0 ? best_val : 0.0;
     }
     return best_action;
+}
+
+EXPORT int expectimax_best_move_c(
+    uint64_t bb,
+    int depth,
+    double discount,
+    uint32_t excluded_mask,
+    double corner_shaping,
+    int endgame_depth5,
+    int endgame_16384,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts,
+    double *out_best_score
+) {
+    NTupleStageC single_stage;
+    single_stage.min_exp = 0;
+    single_stage.num_tuples = num_tuples;
+    single_stage.backoff_split = backoff_split;
+    single_stage.max_exp = max_exp;
+    single_stage.tables = tables;
+    single_stage.tuple_lens = tuple_lens;
+    single_stage.sym_shifts = sym_shifts;
+    return expectimax_best_move_staged_c(
+        bb,
+        depth,
+        discount,
+        excluded_mask,
+        corner_shaping,
+        endgame_depth5,
+        endgame_16384,
+        1,
+        &single_stage,
+        out_best_score
+    );
 }
