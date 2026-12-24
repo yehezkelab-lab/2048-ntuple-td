@@ -853,6 +853,7 @@ def train_ntuple_td(
     use_c: bool = True,
     chunk_size: int | None = None,
     initial_states: Path | Sequence[int] | np.ndarray | None = None,
+    target_depth: int = 1,
 ) -> dict[str, Any]:
     """Train an NTupleTDEvaluator via fast C DLL (or pure-Python fallback) self-play."""
     effective_resume = resume_path if resume_path is not None else resume_from
@@ -880,6 +881,9 @@ def train_ntuple_td(
         active = evaluator
 
     total_eps = max(1, episodes)
+    eff_target_depth = int(target_depth)
+    if eff_target_depth < 1:
+        raise ValueError(f"target_depth must be >= 1; got {eff_target_depth}.")
     lr_start = float(lr)
     lr_final = lr_start if lr_end is None else float(lr_end)
     scores: list[int] = []
@@ -901,7 +905,7 @@ def train_ntuple_td(
         if initial_pool.size == 0:
             raise ValueError("initial_states must contain at least one bitboard.")
 
-    if initial_pool is None and use_c and active.using_c_backend and _C_LIB is not None:
+    if eff_target_depth == 1 and initial_pool is None and use_c and active.using_c_backend and _C_LIB is not None:
         if chunk_size is not None:
             eff_chunk_size = max(1, min(total_eps, int(chunk_size)))
         elif total_eps >= 10_000:
@@ -1009,6 +1013,7 @@ def train_ntuple_td(
             ep_steps = 0
             afterstate_bbs: list[int] = []
             rewards_after: list[float] = []
+            target_values: list[float] = []
             progress = float(ep) / float(max(1, total_eps - 1))
             epsilon = max(0.0, float(epsilon_start) + progress * (float(epsilon_end) - float(epsilon_start)))
             ep_lr = _interpolated_lr(lr_start, lr_final, progress)
@@ -1027,22 +1032,43 @@ def train_ntuple_td(
                 best_rew = 0
                 best_phi = prev_phi
                 best_val = -float("inf")
-                for action in valid_actions:
-                    cand_bb, cand_rew = step_bitboard(bb, action)
-                    _, _, cand_phi = _bitboard_any_corner_potential(cand_bb, corner_shaping)
-                    # Potential-based any-corner shaping (phi' - phi) preserves D4 symmetry and return optimality.
-                    delta_phi = cand_phi - prev_phi
-                    candidates.append((cand_bb, cand_rew, cand_phi))
-                    val = float(cand_rew) + delta_phi + active.evaluate_afterstate_bitboard(cand_bb)
-                    if val > best_val:
-                        best_val = val
-                        best_after_bb = cand_bb
-                        best_rew = cand_rew
-                        best_phi = cand_phi
+                if eff_target_depth >= 2:
+                    best_action, best_val = active.select_best_move_bitboard(
+                        bb,
+                        depth=eff_target_depth,
+                        discount=gamma,
+                        deshape=(corner_shaping > 0.0),
+                        corner_shaping=corner_shaping,
+                        endgame_depth5=False,
+                        endgame_16384=False,
+                    )
+                    for action in valid_actions:
+                        cand_bb, cand_rew = step_bitboard(bb, action)
+                        _, _, cand_phi = _bitboard_any_corner_potential(cand_bb, corner_shaping)
+                        candidates.append((cand_bb, cand_rew, cand_phi))
+                        if action == best_action:
+                            best_after_bb = cand_bb
+                            best_rew = cand_rew
+                            best_phi = cand_phi
+                else:
+                    for action in valid_actions:
+                        cand_bb, cand_rew = step_bitboard(bb, action)
+                        _, _, cand_phi = _bitboard_any_corner_potential(cand_bb, corner_shaping)
+                        # Potential-based any-corner shaping (phi' - phi) preserves D4 symmetry and return optimality.
+                        delta_phi = cand_phi - prev_phi
+                        candidates.append((cand_bb, cand_rew, cand_phi))
+                        val = float(cand_rew) + delta_phi + active.evaluate_afterstate_bitboard(cand_bb)
+                        if val > best_val:
+                            best_val = val
+                            best_after_bb = cand_bb
+                            best_rew = cand_rew
+                            best_phi = cand_phi
 
                 if rewards_after:
-                    # Bootstrap previous afterstate off greedy best continuation reward + corner potential delta.
+                    # Bootstrap previous afterstate off greedy/Expectimax best continuation.
                     rewards_after[-1] = float(best_rew) + (best_phi - prev_phi)
+                    if eff_target_depth >= 2:
+                        target_values[-1] = float(best_val) - (prev_phi if corner_shaping > 0.0 else 0.0)
 
                 if epsilon > 0.0 and len(candidates) > 1 and float(rng.random()) < epsilon:
                     chosen_bb, chosen_rew, prev_phi = candidates[int(rng.integers(0, len(candidates)))]
@@ -1051,18 +1077,34 @@ def train_ntuple_td(
 
                 afterstate_bbs.append(chosen_bb)
                 rewards_after.append(0.0)
+                target_values.append(0.0)
 
                 ep_score += int(chosen_rew)
                 ep_steps += 1
                 bb = spawn_random_bitboard(chosen_bb, rng)
 
-            active.update_trajectory_td_lambda(
-                afterstate_bbs,
-                rewards_after,
-                lr=ep_lr,
-                gamma=gamma,
-                lam=lam,
-            )
+            if eff_target_depth >= 2:
+                lam_val = min(1.0, max(0.0, float(lam)))
+                next_return = 0.0
+                for idx in range(len(afterstate_bbs) - 1, -1, -1):
+                    if idx == len(afterstate_bbs) - 1:
+                        t_val = 0.0
+                    elif lam_val > 0.0:
+                        t_val = (1.0 - lam_val) * target_values[idx] + lam_val * (
+                            rewards_after[idx] + float(gamma) * next_return
+                        )
+                    else:
+                        t_val = target_values[idx]
+                    active.update_afterstate_bitboard(afterstate_bbs[idx], target=t_val, lr=ep_lr)
+                    next_return = t_val
+            else:
+                active.update_trajectory_td_lambda(
+                    afterstate_bbs,
+                    rewards_after,
+                    lr=ep_lr,
+                    gamma=gamma,
+                    lam=lam,
+                )
 
             ep_max_exp, ep_in_corner, _ = _bitboard_any_corner_potential(bb, corner_shaping)
             ep_max_tile = (1 << ep_max_exp) if ep_max_exp > 0 else 0
@@ -1098,6 +1140,7 @@ def train_ntuple_td(
     active.metadata["epsilon_start"] = float(epsilon_start)
     active.metadata["epsilon_end"] = float(epsilon_end)
     active.metadata["seed"] = int(seed)
+    active.metadata["target_depth"] = eff_target_depth
     raw_history = active.metadata.get("training_history")
     history: list[dict[str, Any]] = (
         list(raw_history) if isinstance(raw_history, list) else []
@@ -1120,6 +1163,7 @@ def train_ntuple_td(
             "gamma": float(gamma),
             "corner_shaping": float(corner_shaping),
             "seed": int(seed),
+            "target_depth": eff_target_depth,
             "mean_score": float(np.mean(scores)),
             "max_score": int(np.max(scores)),
             "best_max_tile": int(np.max(max_tiles)),
@@ -1205,6 +1249,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional .npy file of uint64 bitboards to sample episode starting states from.",
     )
+    parser.add_argument(
+        "--target-depth",
+        type=int,
+        default=1,
+        help="Expectimax depth (>= 1) used for TD targets and move selection during training.",
+    )
     return parser.parse_args()
 
 
@@ -1232,4 +1282,5 @@ if __name__ == "__main__":
         layout=resolved_layout,
         use_c=not args.no_c,
         initial_states=args.initial_states,
+        target_depth=args.target_depth,
     )

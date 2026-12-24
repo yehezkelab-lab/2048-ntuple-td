@@ -1016,3 +1016,27 @@ def test_train_ntuple_td_with_initial_states_npy(tmp_path: Path) -> None:
     assert meta["initial_states"] == str(init_path)
     assert meta["initial_states_count"] == 1
     assert meta["training_history"][-1]["episodes_added"] == 5
+
+
+def test_train_ntuple_td_with_target_depth_2(tmp_path: Path) -> None:
+    ckpt = tmp_path / "td_d2.npz"
+    summary = train_ntuple_td(
+        episodes=4,
+        max_steps=15,
+        lr=0.01,
+        lr_end=0.005,
+        gamma=1.0,
+        lam=0.0,
+        epsilon_start=0.0,
+        epsilon_end=0.0,
+        corner_shaping=0.0,
+        seed=13,
+        layout="compact",
+        save_path=ckpt,
+        target_depth=2,
+        verbose=False,
+    )
+    assert summary["episodes"] == 4
+    meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["target_depth"] == 2
+    assert meta["training_history"][-1]["target_depth"] == 2
