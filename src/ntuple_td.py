@@ -142,6 +142,24 @@ def _load_c_backend(dll_path: Path = DEFAULT_C_DLL_PATH) -> ctypes.CDLL | None:
             ]
             lib.expectimax_best_move_staged_c.restype = ctypes.c_int
 
+        if hasattr(lib, "expectimax_best_move_staged_budget_c"):
+            lib.expectimax_best_move_staged_budget_c.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_uint32,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(NTupleStageC),
+                ctypes.c_double,
+                ctypes.c_int64,
+                _C_DOUBLE_P,
+                _C_INT_P,
+            ]
+            lib.expectimax_best_move_staged_budget_c.restype = ctypes.c_int
+
         lib.init_tables_c()
         return lib
     except OSError:
@@ -413,7 +431,12 @@ class NTupleTDEvaluator:
     def _init_c_stages(self) -> None:
         self._c_stages_arr: Any = None
         self._c_stage_count: int = 0
-        if not self._stages or not self.using_c_backend:
+        self._c_single_stage_arr: Any = None
+        self.last_depth_reached: int = 0
+        if not self.using_c_backend:
+            return
+        self._c_single_stage_arr = (NTupleStageC * 1)(self._build_c_stage_struct(0))
+        if not self._stages:
             return
         for _, stage_ev in self._stages:
             if not stage_ev.using_c_backend:
@@ -529,8 +552,10 @@ class NTupleTDEvaluator:
         corner_shaping: float | None = None,
         endgame_depth5: bool = True,
         endgame_16384: bool = False,
+        time_budget_ms: float = 0.0,
+        node_budget: int = 0,
     ) -> tuple[int, float]:
-        """Select best valid move via C afterstate Expectimax (depth 1..6) with Python fallback."""
+        """Select best valid move via C afterstate Expectimax (depth 1..6) with optional budget & Python fallback."""
         use_staged_c = bool(
             self._stages
             and self._c_stages_arr is not None
@@ -539,8 +564,21 @@ class NTupleTDEvaluator:
             and _C_LIB is not None
             and hasattr(_C_LIB, "expectimax_best_move_staged_c")
         )
+        eff_time_budget = float(time_budget_ms)
+        eff_node_budget = int(node_budget)
+        has_budget = eff_time_budget > 0.0 or eff_node_budget > 0
+        use_budget_c = bool(
+            has_budget
+            and self.using_c_backend
+            and _C_LIB is not None
+            and hasattr(_C_LIB, "expectimax_best_move_staged_budget_c")
+            and (
+                (self._stages and self._c_stages_arr is not None and self._c_stage_count > 0)
+                or (not self._stages and self._c_single_stage_arr is not None)
+            )
+        )
         root_ev = self._resolve_active_evaluator(bb)
-        if not use_staged_c and root_ev is not self:
+        if not use_staged_c and not use_budget_c and root_ev is not self:
             return root_ev.select_best_move_bitboard(
                 bb,
                 depth=depth,
@@ -550,6 +588,8 @@ class NTupleTDEvaluator:
                 corner_shaping=corner_shaping,
                 endgame_depth5=endgame_depth5,
                 endgame_16384=endgame_16384,
+                time_budget_ms=time_budget_ms,
+                node_budget=node_budget,
             )
         excluded_mask = 0
         if excluded_actions:
@@ -557,7 +597,7 @@ class NTupleTDEvaluator:
                 if 0 <= int(act) < 4:
                     excluded_mask |= 1 << int(act)
 
-        param_ev = root_ev if use_staged_c else self
+        param_ev = root_ev if (use_staged_c or use_budget_c) else self
         eff_discount = (
             float(discount)
             if discount is not None
@@ -572,6 +612,31 @@ class NTupleTDEvaluator:
                 else param_ev.default_deshape_weight
             )
         )
+
+        if use_budget_c and _C_LIB is not None:
+            best_score = ctypes.c_double(0.0)
+            depth_reached = ctypes.c_int(0)
+            c_stages = self._c_stages_arr if self._stages else self._c_single_stage_arr
+            c_count = self._c_stage_count if self._stages else 1
+            action = int(
+                _C_LIB.expectimax_best_move_staged_budget_c(
+                    ctypes.c_uint64(bb),
+                    int(depth),
+                    eff_discount,
+                    ctypes.c_uint32(excluded_mask),
+                    float(eff_corner_shaping),
+                    1 if endgame_depth5 else 0,
+                    1 if endgame_16384 else 0,
+                    c_count,
+                    c_stages,
+                    eff_time_budget,
+                    eff_node_budget,
+                    ctypes.byref(best_score),
+                    ctypes.byref(depth_reached),
+                )
+            )
+            self.last_depth_reached = int(depth_reached.value)
+            return action, float(best_score.value)
 
         if use_staged_c and _C_LIB is not None:
             best_score = ctypes.c_double(0.0)

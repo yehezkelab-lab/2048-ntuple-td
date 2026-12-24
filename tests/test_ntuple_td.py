@@ -1385,3 +1385,198 @@ def test_mixed_replay_ratio_training(tmp_path: Path) -> None:
     meta = json.loads(ckpt.with_suffix(".json").read_text(encoding="utf-8"))
     assert meta["replay_ratio"] == pytest.approx(0.2)
     assert meta["initial_states_count"] == 1
+
+
+def test_c_budgeted_id_fallback_when_no_budget() -> None:
+    """When time_budget_ms<=0 and node_budget<=0, budgeted C entry matches fixed-depth exactly."""
+    import ctypes
+    from src.ntuple_td import _C_LIB
+
+    assert _C_LIB is not None and hasattr(_C_LIB, "expectimax_best_move_staged_budget_c")
+
+    base = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    stage_8k = NTupleTDEvaluator(layout="6tuple_backoff", use_c=True)
+    rng = np.random.default_rng(19)
+    for ev_s, base_val in ((base, 4000.0), (stage_4k, 6000.0), (stage_8k, 8000.0)):
+        for tbl in ev_s.tables[: ev_s.backoff_split]:
+            tbl[:] = rng.normal(loc=base_val, scale=150.0, size=tbl.shape).astype(np.float32)
+        for tbl in ev_s.tables[ev_s.backoff_split :]:
+            tbl[:] = rng.normal(loc=0.0, scale=25.0, size=tbl.shape).astype(np.float32)
+
+    staged = NTupleTDEvaluator(
+        layout="6tuple_backoff",
+        weights=base.tables,
+        metadata={"gamma": 1.0, "corner_shaping": 0.0},
+        use_c=True,
+        stage_evaluators=[(4096, stage_4k), (8192, stage_8k)],
+    )
+    boards = [
+        np.array([[2048, 2048, 512, 128], [256, 64, 32, 16], [8, 4, 0, 0], [0, 0, 0, 0]], dtype=np.int64),
+        np.array([[8192, 4096, 512, 128], [256, 64, 32, 16], [8, 4, 2, 0], [0, 0, 0, 0]], dtype=np.int64),
+    ]
+    for b in boards:
+        bb = board_to_exponents_bitboard(b)
+        act_fixed, val_fixed = staged.select_best_move_bitboard(
+            bb, depth=4, discount=1.0, deshape=False, endgame_depth5=True, endgame_16384=True
+        )
+        act_zero_b, val_zero_b = staged.select_best_move_bitboard(
+            bb,
+            depth=4,
+            discount=1.0,
+            deshape=False,
+            endgame_depth5=True,
+            endgame_16384=True,
+            time_budget_ms=0.0,
+            node_budget=0,
+        )
+        assert (act_zero_b, val_zero_b) == (act_fixed, pytest.approx(val_fixed, rel=0.0, abs=1e-12))
+
+        c_score = ctypes.c_double(0.0)
+        c_depth = ctypes.c_int(0)
+        c_act = int(
+            _C_LIB.expectimax_best_move_staged_budget_c(
+                ctypes.c_uint64(bb),
+                4,
+                1.0,
+                0,
+                0.0,
+                1,
+                1,
+                staged._c_stage_count,
+                staged._c_stages_arr,
+                0.0,
+                0,
+                ctypes.byref(c_score),
+                ctypes.byref(c_depth),
+            )
+        )
+        assert c_act == act_fixed
+        assert float(c_score.value) == pytest.approx(val_fixed, rel=0.0, abs=1e-12)
+        assert int(c_depth.value) in (4, 5, 6)
+
+
+def test_c_budgeted_id_expiry_aborts_cleanly_and_returns_completed_depth() -> None:
+    """Budgeted ID cleanly returns last fully completed depth when time or node budget expires."""
+    board_open = np.array(
+        [[4096, 2048, 512, 128], [256, 64, 32, 16], [8, 4, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    bb = board_to_exponents_bitboard(board_open)
+
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="compact", use_c=True)
+    rng = np.random.default_rng(31)
+    for tbl in base.tables:
+        tbl[:] = rng.normal(loc=5000.0, scale=200.0, size=tbl.shape).astype(np.float32)
+    for tbl in stage_4k.tables:
+        tbl[:] = rng.normal(loc=9000.0, scale=200.0, size=tbl.shape).astype(np.float32)
+
+    staged = NTupleTDEvaluator(
+        layout="compact",
+        weights=base.tables,
+        metadata={"gamma": 1.0, "corner_shaping": 0.0},
+        use_c=True,
+        stage_evaluators=[(4096, stage_4k)],
+    )
+
+    # Tight node_budget=1 aborts d=2 and falls back to completed 1-ply seed (d=1).
+    act_n1, val_n1 = staged.select_best_move_bitboard(
+        bb, depth=5, discount=1.0, deshape=False, node_budget=1
+    )
+    assert staged.last_depth_reached == 1
+    exp_act_d1, exp_val_d1 = staged.select_best_move_bitboard(
+        bb, depth=1, discount=1.0, deshape=False
+    )
+    assert (act_n1, val_n1) == (exp_act_d1, pytest.approx(exp_val_d1, rel=0.0, abs=1e-9))
+
+    # Mid node_budget=300 completes d=2 and aborts partway through d=3/d=4 without corrupting d=2 result.
+    act_mid, val_mid = staged.select_best_move_bitboard(
+        bb, depth=5, discount=1.0, deshape=False, endgame_depth5=False, node_budget=300
+    )
+    reached_mid = staged.last_depth_reached
+    assert 2 <= reached_mid < 5
+    exp_act_mid, exp_val_mid = staged.select_best_move_bitboard(
+        bb, depth=reached_mid, discount=1.0, deshape=False, endgame_depth5=False
+    )
+    assert (act_mid, val_mid) == (exp_act_mid, pytest.approx(exp_val_mid, rel=1e-6, abs=1e-4))
+
+    # Tiny time_budget_ms aborts cleanly and still returns a valid move (>=1 ply).
+    act_t0, val_t0 = staged.select_best_move_bitboard(
+        bb, depth=5, discount=1.0, deshape=False, time_budget_ms=0.001
+    )
+    assert act_t0 in (0, 1, 2, 3)
+    assert staged.last_depth_reached >= 1
+    assert np.isfinite(val_t0)
+
+    # Generous budget reaches max depth and agrees with fixed depth=4.
+    act_full, val_full = staged.select_best_move_bitboard(
+        bb,
+        depth=4,
+        discount=1.0,
+        deshape=False,
+        endgame_depth5=False,
+        node_budget=5_000_000,
+    )
+    assert staged.last_depth_reached == 4
+    exp_act_d4, exp_val_d4 = staged.select_best_move_bitboard(
+        bb, depth=4, discount=1.0, deshape=False, endgame_depth5=False
+    )
+    assert (act_full, val_full) == (exp_act_d4, pytest.approx(exp_val_d4, rel=1e-6, abs=1e-4))
+
+
+def test_c_budgeted_id_tt_guard_across_depths_and_stage_boundaries() -> None:
+    """TT generation resets per ID depth and aborts do not leak across depths or table updates."""
+    boundary_2k = np.array(
+        [
+            [2048, 2048, 1024, 512],
+            [256, 128, 64, 32],
+            [16, 8, 4, 0],
+            [2, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    bb_2k = board_to_exponents_bitboard(boundary_2k)
+
+    base = NTupleTDEvaluator(layout="compact", use_c=True)
+    stage_4k = NTupleTDEvaluator(layout="compact", use_c=True)
+    for tbl in base.tables:
+        tbl.fill(1000.0)
+    for tbl in stage_4k.tables:
+        tbl.fill(-100000.0)
+
+    staged = NTupleTDEvaluator(
+        layout="compact",
+        weights=base.tables,
+        metadata={"gamma": 1.0, "corner_shaping": 0.0},
+        use_c=True,
+        stage_evaluators=[(4096, stage_4k)],
+    )
+
+    # Run budgeted ID that completes d=2 and aborts mid-d=3 on stage boundary.
+    act_abort, val_abort = staged.select_best_move_bitboard(
+        bb_2k, depth=3, discount=1.0, deshape=False, node_budget=60
+    )
+    assert staged.last_depth_reached in (1, 2, 3)
+    assert act_abort == 1
+    assert val_abort >= 1000.0
+
+    # Generous ID reaching depth=3 matches fixed depth=3 cleanly across stage boundaries.
+    act_d3, val_d3 = staged.select_best_move_bitboard(
+        bb_2k, depth=3, discount=1.0, deshape=False, node_budget=1_000_000
+    )
+    assert staged.last_depth_reached == 3
+    fixed_act_d3, fixed_val_d3 = staged.select_best_move_bitboard(
+        bb_2k, depth=3, discount=1.0, deshape=False
+    )
+    assert (act_d3, val_d3) == (fixed_act_d3, pytest.approx(fixed_val_d3, rel=0.0, abs=1e-9))
+
+    # Mutate stage_4k weights and re-run: neither cross-call TT nor previous abort may leak.
+    for tbl in stage_4k.tables:
+        tbl.fill(250000.0)
+    act_new, val_new = staged.select_best_move_bitboard(
+        bb_2k, depth=3, discount=1.0, deshape=False, time_budget_ms=500.0
+    )
+    assert act_new in (2, 3)
+    assert staged.last_depth_reached == 3
+    assert val_new > 200000.0
