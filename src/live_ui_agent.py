@@ -643,6 +643,104 @@ def render_best_showcase(
     return output_path
 
 
+def _format_board_screenshot_path(
+    *,
+    prefix: str,
+    screenshots_dir: Path = DEFAULT_SCREENSHOTS_DIR,
+) -> Path:
+    screenshots_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_path = screenshots_dir / f"{prefix}_{stamp}.png"
+    suffix = 1
+    while out_path.exists():
+        out_path = screenshots_dir / f"{prefix}_{stamp}_{suffix}.png"
+        suffix += 1
+    return out_path
+
+
+def render_original_board_only_png(
+    board: np.ndarray | list[list[int]],
+    *,
+    output_path: Path,
+    score: int = 0,
+    best_score: int = 0,
+    template_path: Path = DEFAULT_ORIGINAL_2048_TEMPLATE,
+) -> Path:
+    """Render ONLY the 4x4 2048 board container using original HTML/CSS (with clean Pillow fallback)."""
+    arr = np.asarray(board, dtype=np.int64)
+    if arr.shape != (4, 4):
+        raise ValueError(f"Expected 4x4 board, got shape {arr.shape}.")
+
+    resolved_template = Path(template_path).resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if resolved_template.exists():
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as pw:
+                browser = None
+                for channel in ("chrome", "msedge", None):
+                    try:
+                        kwargs: dict[str, Any] = {"headless": True}
+                        if channel is not None:
+                            kwargs["channel"] = channel
+                        browser = pw.chromium.launch(**kwargs)
+                        break
+                    except Exception:
+                        continue
+                if browser is not None:
+                    try:
+                        page = browser.new_page(
+                            viewport={"width": 580, "height": 740},
+                            device_scale_factor=2,
+                        )
+                        page.goto(resolved_template.as_uri(), wait_until="load")
+                        page.evaluate(
+                            "(payload) => window.renderState(payload)",
+                            {
+                                "board": arr.tolist(),
+                                "score": int(score),
+                                "best": max(int(score), int(best_score)),
+                            },
+                        )
+                        locator = page.locator(".game-container").first
+                        if locator.count() > 0 and locator.is_visible():
+                            locator.screenshot(path=str(output_path))
+                            return output_path
+                    finally:
+                        browser.close()
+        except Exception:
+            pass
+
+    # Pure-Pillow board-only fallback (#bbada0 container + 4x4 tiles, zero headers/watermarks).
+    board_px = 500
+    gap = 15
+    cell = (board_px - gap * 5) // 4
+    img = Image.new("RGB", (board_px, board_px), "#bbada0")
+    draw = ImageDraw.Draw(img)
+    for r in range(4):
+        for c in range(4):
+            val = int(arr[r, c])
+            bg, fg = _TK_TILE_COLORS.get(val, ("#12100d", "#f9f6f2"))
+            x0 = gap + c * (cell + gap)
+            y0 = gap + r * (cell + gap)
+            draw.rounded_rectangle([x0, y0, x0 + cell, y0 + cell], radius=6, fill=bg)
+            if val > 0:
+                label = str(val)
+                font = _fit_text_font(
+                    draw,
+                    label,
+                    max_width=cell * 0.84,
+                    max_height=cell * 0.72,
+                    start_size=_tile_font_size_base(label),
+                    min_size=18,
+                    bold=True,
+                )
+                _draw_centered_text(draw, (x0, y0, x0 + cell, y0 + cell), label, font=font, fill=fg)
+    img.save(output_path)
+    return output_path
+
+
 def save_eval_board_screenshot(
     board: np.ndarray,
     *,
@@ -893,6 +991,8 @@ class LiveTk2048App:
         max_steps: int | None = None,
         auto_close: bool = False,
         bests_dir: Path = DEFAULT_BESTS_DIR,
+        screenshot_tile: int = 8192,
+        screenshots_dir: Path | None = None,
     ) -> None:
         self.evaluator, self.ntuple_evaluator = resolve_ntuple_evaluator(
             evaluator, ntuple_weights_path, ntuple_evaluator
@@ -927,6 +1027,17 @@ class LiveTk2048App:
         self.max_steps = max_steps
         self.auto_close = auto_close
         self.bests_dir = bests_dir
+        self.screenshot_tile = int(screenshot_tile)
+        self.screenshots_dir = (
+            screenshots_dir
+            if screenshots_dir is not None
+            else (
+                DEFAULT_SCREENSHOTS_DIR
+                if Path(bests_dir) == DEFAULT_BESTS_DIR
+                else Path(bests_dir) / "screenshots"
+            )
+        )
+        self._seen_board_shots: set[int] = set()
 
         self.engine = Env2048(seed=seed)
         self.steps = 0
@@ -1080,6 +1191,21 @@ class LiveTk2048App:
                 for m in MILESTONE_TILES:
                     if cur_max >= m:
                         self._seen_milestones.add(m)
+            shot_targets = [16384, *MILESTONE_TILES]
+            if self.screenshot_tile > 0:
+                shot_targets.insert(0, self.screenshot_tile)
+            for target_t in shot_targets:
+                if cur_max >= target_t and target_t not in self._seen_board_shots:
+                    self._seen_board_shots.add(target_t)
+                    out_p = _format_board_screenshot_path(
+                        prefix=f"board_{cur_max}",
+                        screenshots_dir=self.screenshots_dir,
+                    )
+                    render_original_board_only_png(
+                        self.engine.board,
+                        score=int(self.engine.score),
+                        output_path=out_p,
+                    )
         else:
             self.noop_attempts += 1
             self.excluded_actions.add(action)
@@ -1170,6 +1296,16 @@ class LiveTk2048App:
                 bests_dir=self.bests_dir,
                 board=self.engine.board,
             )
+            if self.saved_screenshot is not None:
+                rec_out = _format_board_screenshot_path(
+                    prefix=f"board_record_{int(self.engine.score)}_max_{max_tile}",
+                    screenshots_dir=self.screenshots_dir,
+                )
+                render_original_board_only_png(
+                    self.engine.board,
+                    score=int(self.engine.score),
+                    output_path=rec_out,
+                )
             print(
                 f"Tk Live UI finished -> Score: {self.engine.score} | "
                 f"Max Tile: {max_tile} | Steps: {self.steps} | "
@@ -1597,11 +1733,20 @@ def run_browser_ui_agent(
     games: int = 1,
     bests_dir: Path = DEFAULT_BESTS_DIR,
     screenshot_tile: int = 8192,
-    screenshots_dir: Path = DEFAULT_SCREENSHOTS_DIR,
+    screenshots_dir: Path | None = None,
     stop_on_screenshot: bool = False,
     reloader: ModelReloader | None = None,
 ) -> list[dict[str, Any]]:
     """Connect Playwright to a live browser 2048 UI, playing consecutive games."""
+    eff_screenshots_dir = (
+        screenshots_dir
+        if screenshots_dir is not None
+        else (
+            DEFAULT_SCREENSHOTS_DIR
+            if Path(bests_dir) == DEFAULT_BESTS_DIR
+            else Path(bests_dir) / "screenshots"
+        )
+    )
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -1820,11 +1965,28 @@ def run_browser_ui_agent(
                             board_screenshot_path = capture_browser_board_screenshot(
                                 page,
                                 tile_value=max_tile,
-                                screenshots_dir=screenshots_dir,
+                                screenshots_dir=eff_screenshots_dir,
                             )
                             if board_screenshot_path is not None and stop_on_screenshot:
                                 stop_requested = True
                                 break
+                        for hi_tile in (16384, *MILESTONE_TILES):
+                            if (
+                                not stop_requested
+                                and max_tile >= hi_tile
+                                and hi_tile not in seen_milestones
+                                and (
+                                    screenshot_tile <= 0
+                                    or hi_tile > screenshot_tile
+                                    or board_screenshot_path is not None
+                                )
+                            ):
+                                capture_browser_board_screenshot(
+                                    page,
+                                    tile_value=max_tile,
+                                    screenshots_dir=eff_screenshots_dir,
+                                )
+                                seen_milestones.add(hi_tile)
 
                 elapsed = max(1e-6, time.perf_counter() - start_time)
                 speed = steps / elapsed
@@ -1839,6 +2001,17 @@ def run_browser_ui_agent(
                     bests_dir=bests_dir,
                     board=board,
                 )
+                if saved_shot is not None and not stop_requested:
+                    rec_out = _format_board_screenshot_path(
+                        prefix=f"board_record_{score}_max_{max_tile}",
+                        screenshots_dir=eff_screenshots_dir,
+                    )
+                    render_original_board_only_png(
+                        board,
+                        score=score,
+                        best_score=score,
+                        output_path=rec_out,
+                    )
                 print(
                     f"Browser Live UI (game {game_idx}/{total_label}) finished -> "
                     f"Score: {score} | Max Tile: {max_tile} | "
@@ -1902,9 +2075,20 @@ def run_fast_local_games(
     seed: int | None = None,
     max_steps: int | None = None,
     bests_dir: Path = DEFAULT_BESTS_DIR,
+    screenshot_tile: int = 8192,
+    screenshots_dir: Path | None = None,
     reloader: ModelReloader | None = None,
 ) -> list[dict[str, Any]]:
     """Run fast local 2048 games with checkpoint hot-reload and save bests/."""
+    eff_screenshots_dir = (
+        screenshots_dir
+        if screenshots_dir is not None
+        else (
+            DEFAULT_SCREENSHOTS_DIR
+            if Path(bests_dir) == DEFAULT_BESTS_DIR
+            else Path(bests_dir) / "screenshots"
+        )
+    )
     active_eval, active_ntuple = resolve_ntuple_evaluator(
         evaluator, ntuple_weights_path, ntuple_evaluator
     )
@@ -1936,6 +2120,7 @@ def run_fast_local_games(
         steps = 0
         boost_tracker = _Boost8192Tracker(f"Game {game_idx}")
         seen_milestones: set[int] = set()
+        seen_board_shots: set[int] = set()
         start_time = time.perf_counter()
 
         while not env.is_game_over():
@@ -1979,6 +2164,21 @@ def run_fast_local_games(
                     for m in MILESTONE_TILES:
                         if cur_max >= m:
                             seen_milestones.add(m)
+                shot_targets = [16384, *MILESTONE_TILES]
+                if screenshot_tile >= 16384:
+                    shot_targets.insert(0, int(screenshot_tile))
+                for target_t in shot_targets:
+                    if cur_max >= target_t and target_t not in seen_board_shots:
+                        seen_board_shots.add(target_t)
+                        shot_out = _format_board_screenshot_path(
+                            prefix=f"board_{cur_max}",
+                            screenshots_dir=eff_screenshots_dir,
+                        )
+                        render_original_board_only_png(
+                            board,
+                            score=int(env.score),
+                            output_path=shot_out,
+                        )
 
         elapsed = max(1e-6, time.perf_counter() - start_time)
         speed = steps / elapsed
@@ -2010,6 +2210,16 @@ def run_fast_local_games(
             bests_dir=bests_dir,
             board=board,
         )
+        if saved_shot is not None:
+            rec_shot_out = _format_board_screenshot_path(
+                prefix=f"board_record_{score}_max_{max_tile}",
+                screenshots_dir=eff_screenshots_dir,
+            )
+            render_original_board_only_png(
+                board,
+                score=score,
+                output_path=rec_shot_out,
+            )
         print(
             f"Fast Local (game {game_idx}/{total_label}) -> "
             f"Score: {score} | Max Tile: {max_tile} | "
@@ -2243,6 +2453,8 @@ if __name__ == "__main__":
             max_steps=args.max_steps,
             auto_close=args.auto_close,
             bests_dir=args.bests_dir,
+            screenshot_tile=args.screenshot_tile,
+            screenshots_dir=args.screenshots_dir,
         )
         app.run()
     elif args.mode == "fast":
@@ -2263,6 +2475,8 @@ if __name__ == "__main__":
             seed=args.seed,
             max_steps=args.max_steps,
             bests_dir=args.bests_dir,
+            screenshot_tile=args.screenshot_tile,
+            screenshots_dir=args.screenshots_dir,
         )
     else:
         try:

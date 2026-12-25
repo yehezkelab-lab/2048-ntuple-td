@@ -1521,6 +1521,31 @@ def test_tile_131072_css_and_milestone_snapshots_preserve_best_record(
     assert load_best_record(fast_bests)["best_score"] == 500000
 
 
+def test_clean_board_only_screenshot_renders_without_overlays(tmp_path: Path) -> None:
+    from PIL import Image
+    from src.live_ui_agent import render_original_board_only_png
+
+    board = np.array(
+        [
+            [16384, 8192, 4096, 2048],
+            [1024, 512, 256, 128],
+            [64, 32, 16, 8],
+            [4, 2, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    out = render_original_board_only_png(
+        board,
+        score=366280,
+        best_score=366280,
+        output_path=tmp_path / "board_16384_clean.png",
+    )
+    assert out.exists() and out.stat().st_size > 1000
+    with Image.open(out) as im:
+        # Clean square 4x4 board container (no extra tall header or browser chrome).
+        assert im.width == im.height >= 400
+
+
 def test_live_browser_game_html_matches_original_score_best_and_intro() -> None:
     game_html = Path(__file__).resolve().parent.parent / "app" / "static" / "game.html"
     html_text = game_html.read_text(encoding="utf-8")
