@@ -1693,3 +1693,54 @@ def test_prob_cutoff_cli_and_adaptive_depth_cap(monkeypatch) -> None:
     )
     assert seen == [(6, 0.0), (7, 0.001)]
 
+
+def test_6tuple_v2_backoff_layout_c_parity_and_replay_c(tmp_path: Path) -> None:
+    """Verify 6tuple_v2_backoff (6x4 + 6x6) C parity, RAM footprint, save/load, and C replay batch."""
+    ev_c = NTupleTDEvaluator(layout="6tuple_v2_backoff", use_c=True)
+    ev_py = NTupleTDEvaluator(layout="6tuple_v2_backoff", use_c=False)
+    assert ev_c.backoff_split == 6
+    assert len(ev_c.tuples) == 12
+    assert ev_c.memory_bytes == (6 * (16**4) + 6 * (16**6)) * 4
+
+    board = np.array(
+        [[8192, 4096, 1024, 512], [256, 128, 64, 32], [16, 8, 4, 2], [2, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    bb = board_to_exponents_bitboard(board)
+    err_c = ev_c.update_afterstate_bitboard(bb, target=50000.0, lr=0.1)
+    err_py = ev_py.update_afterstate_bitboard(bb, target=50000.0, lr=0.1)
+    assert err_c == pytest.approx(err_py, rel=1e-5, abs=1e-3)
+    assert ev_c.evaluate_afterstate_bitboard(bb) == pytest.approx(
+        ev_py.evaluate_afterstate_bitboard(bb), rel=1e-5, abs=1e-3
+    )
+
+    ckpt = tmp_path / "v2_roundtrip.npz"
+    ev_c.save(ckpt)
+    reloaded = NTupleTDEvaluator.load(ckpt)
+    assert reloaded.layout_name == "6tuple_v2_backoff"
+    assert reloaded.backoff_split == 6
+    assert reloaded.evaluate_afterstate_bitboard(bb) == pytest.approx(
+        ev_c.evaluate_afterstate_bitboard(bb), rel=1e-6, abs=1e-4
+    )
+
+    init_path = tmp_path / "init_8k4k.npy"
+    np.save(init_path, np.array([bb], dtype=np.uint64))
+    summary = train_ntuple_td(
+        episodes=20,
+        max_steps=8,
+        lr=0.005,
+        lr_end=0.002,
+        gamma=1.0,
+        lam=0.0,
+        epsilon_start=0.001,
+        epsilon_end=0.0,
+        corner_shaping=0.0,
+        seed=9,
+        layout="compact",
+        save_path=tmp_path / "c_replay_compact.npz",
+        initial_states=init_path,
+        replay_ratio=0.5,
+        verbose=False,
+    )
+    assert summary["episodes"] == 20
+    assert summary["best_max_tile"] >= 8192
