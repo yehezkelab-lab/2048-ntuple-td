@@ -555,7 +555,7 @@ class NTupleTDEvaluator:
         time_budget_ms: float = 0.0,
         node_budget: int = 0,
     ) -> tuple[int, float]:
-        """Select best valid move via C afterstate Expectimax (depth 1..6) with optional budget & Python fallback."""
+        """Select best move via C Expectimax; time/node-budgeted ID caps empty<=2 and bypasses empty>=3."""
         use_staged_c = bool(
             self._stages
             and self._c_stages_arr is not None

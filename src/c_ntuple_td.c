@@ -1278,8 +1278,10 @@ EXPORT int expectimax_best_move_staged_budget_c(
         return -1;
     }
 
-    /* Fall back cleanly to fixed-depth staged Expectimax when no budget is set. */
-    if (time_budget_ms <= 0.0 && node_budget <= 0LL) {
+    const int init_empty = count_empty_bb(bb);
+
+    /* Fall back cleanly to fixed-depth staged Expectimax when no budget is set or empty >= 3. */
+    if ((time_budget_ms <= 0.0 && node_budget <= 0LL) || init_empty >= 3) {
         int unused_empty = 0;
         int unused_boost = 0;
         int eff_depth = resolve_effective_depth_and_boost(
