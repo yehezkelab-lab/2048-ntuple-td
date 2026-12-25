@@ -10,6 +10,18 @@ A complete 4×4 **2048** engine, 64-bit bitboard simulator, **C-accelerated 6-tu
 
 ![2048 Best Run Showcase — Score 366,280 (16384 + 8192 + 4096)](screenshots/github_best_showcase.png)
 
+## Quick Start (No Training Required)
+
+1. Download **`ntuple_v2_ckpt_2m.npz`** and **`ntuple_v2_ckpt_2m.json`** from the [`v2.0-ntuple-2m` GitHub Release](https://github.com/yehezkelab-lab/2048-ntuple-td/releases/tag/v2.0-ntuple-2m) and place both files in `models/`.
+2. *(Optional, recommended on Windows for fast C Expectimax)* Compile `src/c_ntuple_td.dll`:
+   ```powershell
+   .\scripts\build_c_ntuple.ps1
+   ```
+3. Run 1 headless test game with the verified `scripts/benchmark_ntuple.py` flags (saving the summary to `models\bench_v2_2m_1g.json` so tracked `bests/benchmark_summary.json` stays untouched):
+   ```powershell
+   python scripts\benchmark_ntuple.py --games 1 --seed 100 --ntuple-weights models\ntuple_v2_ckpt_2m.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth --output models\bench_v2_2m_1g.json
+   ```
+
 ## Benchmarks
 
 Measured via [scripts/benchmark_ntuple.py](scripts/benchmark_ntuple.py) (`20` local headless games, `seed=100`, C backend enabled, runtime `30m 51.1s`) using `models\ntuple_td_6t_backoff_g1_2m5.npz` with `--evaluator ntuple --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth` (saved to [bests/benchmark_summary.json](bests/benchmark_summary.json)):
