@@ -29,7 +29,7 @@ Download **`ntuple_v2_ckpt_2m.npz`** and **`ntuple_v2_ckpt_2m.json`** from the [
 ### 3. Watch Live or Run 1 Benchmark Game
 - **(a) Live Browser Game (`--mode browser`):**
   ```powershell
-  python -m src.live_ui_agent --mode browser --url https://classic.play2048.co/ --evaluator ntuple --ntuple-weights models\ntuple_v2_ckpt_2m.npz --lookahead-depth 4 --ntuple-endgame-16384 --adaptive-depth --delay 0.05
+  python -m src.live_ui_agent --mode browser --url https://classic.play2048.co/ --evaluator ntuple --ntuple-weights models\ntuple_v2_ckpt_2m.npz --lookahead-depth 5 --ntuple-endgame-16384 --adaptive-depth --delay 0.05
   ```
   *(Pass `--headless --auto-close` for automated browser checks, or `--mode tk` for a zero-Playwright desktop GUI.)*
 - **(b) 1-Game Headless Benchmark ([scripts/benchmark_ntuple.py](scripts/benchmark_ntuple.py)):**
