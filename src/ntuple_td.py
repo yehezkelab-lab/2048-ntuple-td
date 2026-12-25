@@ -33,6 +33,7 @@ _C_INT_P = ctypes.POINTER(ctypes.c_int)
 _C_UINT8_P = ctypes.POINTER(ctypes.c_uint8)
 _C_INT32_P = ctypes.POINTER(ctypes.c_int32)
 _C_UINT32_P = ctypes.POINTER(ctypes.c_uint32)
+_C_UINT64_P = ctypes.POINTER(ctypes.c_uint64)
 _C_DOUBLE_P = ctypes.POINTER(ctypes.c_double)
 
 
@@ -108,6 +109,33 @@ def _load_c_backend(dll_path: Path = DEFAULT_C_DLL_PATH) -> ctypes.CDLL | None:
             _C_INT32_P,
         ]
         lib.train_ntuple_batch_c.restype = ctypes.c_int
+
+        if hasattr(lib, "train_ntuple_batch_replay_c"):
+            lib.train_ntuple_batch_replay_c.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                _C_FLOAT_PP,
+                _C_INT_P,
+                _C_UINT8_P,
+                _C_UINT64_P,
+                ctypes.c_int,
+                ctypes.c_double,
+                _C_INT32_P,
+                _C_INT32_P,
+                _C_INT32_P,
+                _C_INT32_P,
+            ]
+            lib.train_ntuple_batch_replay_c.restype = ctypes.c_int
 
         lib.expectimax_best_move_c.argtypes = [
             ctypes.c_uint64,
@@ -215,10 +243,35 @@ SIX_TUPLE_BACKOFF_TEMPLATES: tuple[tuple[tuple[int, int], ...], ...] = (
     *SIX_TUPLE_TEMPLATES,
 )
 
+# Extended v2 layout: 6x4-tuple coarse + 6x6-tuple fine residual (~385.5 MB RAM per stage).
+# Adds central 2x2 / T-4-tuples and corner 3-2-1 triangle + serpentine edge-turn 6-tuples.
+FOUR_TUPLE_V2_BACKOFF_TEMPLATES: tuple[tuple[tuple[int, int], ...], ...] = (
+    *FOUR_TUPLE_BACKOFF_TEMPLATES,
+    ((1, 1), (1, 2), (2, 1), (2, 2)),
+    ((0, 0), (0, 1), (1, 1), (2, 1)),
+)
+
+SIX_TUPLE_V2_TEMPLATES: tuple[tuple[tuple[int, int], ...], ...] = (
+    *SIX_TUPLE_TEMPLATES,
+    ((0, 0), (0, 1), (0, 2), (1, 2), (1, 3), (2, 3)),
+    ((0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (2, 0)),
+)
+
+SIX_TUPLE_V2_BACKOFF_TEMPLATES: tuple[tuple[tuple[int, int], ...], ...] = (
+    *FOUR_TUPLE_V2_BACKOFF_TEMPLATES,
+    *SIX_TUPLE_V2_TEMPLATES,
+)
+
+BACKOFF_LAYOUT_SPLITS: dict[str, int] = {
+    "6tuple_backoff": len(FOUR_TUPLE_BACKOFF_TEMPLATES),
+    "6tuple_v2_backoff": len(FOUR_TUPLE_V2_BACKOFF_TEMPLATES),
+}
+
 NTUPLE_LAYOUTS: dict[str, tuple[tuple[tuple[int, int], ...], ...]] = {
     "compact": COMPACT_NTUPLE_TEMPLATES,
     "6tuple": SIX_TUPLE_TEMPLATES,
     "6tuple_backoff": SIX_TUPLE_BACKOFF_TEMPLATES,
+    "6tuple_v2_backoff": SIX_TUPLE_V2_BACKOFF_TEMPLATES,
 }
 
 DEFAULT_NTUPLE_TEMPLATES = COMPACT_NTUPLE_TEMPLATES
@@ -329,10 +382,8 @@ class NTupleTDEvaluator:
         self.layout_name = _infer_layout_name(self.tuples)
         if backoff_split is not None:
             resolved_split = int(backoff_split)
-        elif self.layout_name == "6tuple_backoff":
-            resolved_split = len(FOUR_TUPLE_BACKOFF_TEMPLATES)
         else:
-            resolved_split = 0
+            resolved_split = BACKOFF_LAYOUT_SPLITS.get(self.layout_name, 0)
         if not (0 <= resolved_split < len(self.tuples)):
             raise ValueError(
                 f"backoff_split must be in 0..{len(self.tuples) - 1}; got {resolved_split}."
@@ -1102,7 +1153,25 @@ def train_ntuple_td(
         if initial_pool.size == 0:
             raise ValueError("initial_states must contain at least one bitboard.")
 
-    if eff_target_depth == 1 and initial_pool is None and use_c and active.using_c_backend and _C_LIB is not None:
+    use_c_batch = bool(
+        eff_target_depth == 1
+        and use_c
+        and active.using_c_backend
+        and _C_LIB is not None
+        and (initial_pool is None or hasattr(_C_LIB, "train_ntuple_batch_replay_c"))
+    )
+    if use_c_batch:
+        c_init_pool = (
+            np.ascontiguousarray(initial_pool, dtype=np.uint64)
+            if initial_pool is not None
+            else None
+        )
+        c_init_ptr = (
+            c_init_pool.ctypes.data_as(_C_UINT64_P)
+            if c_init_pool is not None
+            else ctypes.cast(None, _C_UINT64_P)
+        )
+        c_init_cnt = int(c_init_pool.size) if c_init_pool is not None else 0
         if chunk_size is not None:
             eff_chunk_size = max(1, min(total_eps, int(chunk_size)))
         elif total_eps >= 10_000:
@@ -1140,29 +1209,57 @@ def train_ntuple_td(
             if chunk_seed == 0:
                 chunk_seed = 1
 
-            rc = int(
-                _C_LIB.train_ntuple_batch_c(
-                    int(n_chunk),
-                    int(max_steps) if max_steps is not None else 0,
-                    float(chunk_lr),
-                    float(gamma),
-                    float(lam),
-                    max(0.0, eps_s),
-                    max(0.0, eps_e),
-                    float(corner_shaping),
-                    ctypes.c_uint64(chunk_seed),
-                    len(active.tuples),
-                    active.backoff_split,
-                    active.max_exp,
-                    active._c_table_ptrs,
-                    active._c_tuple_lens,
-                    active._c_sym_shifts_ptr,
-                    c_scores.ctypes.data_as(_C_INT32_P),
-                    c_max_tiles.ctypes.data_as(_C_INT32_P),
-                    c_steps.ctypes.data_as(_C_INT32_P),
-                    c_in_corner.ctypes.data_as(_C_INT32_P),
+            if c_init_pool is not None:
+                rc = int(
+                    _C_LIB.train_ntuple_batch_replay_c(
+                        int(n_chunk),
+                        int(max_steps) if max_steps is not None else 0,
+                        float(chunk_lr),
+                        float(gamma),
+                        float(lam),
+                        max(0.0, eps_s),
+                        max(0.0, eps_e),
+                        float(corner_shaping),
+                        ctypes.c_uint64(chunk_seed),
+                        len(active.tuples),
+                        active.backoff_split,
+                        active.max_exp,
+                        active._c_table_ptrs,
+                        active._c_tuple_lens,
+                        active._c_sym_shifts_ptr,
+                        c_init_ptr,
+                        c_init_cnt,
+                        float(eff_replay_ratio),
+                        c_scores.ctypes.data_as(_C_INT32_P),
+                        c_max_tiles.ctypes.data_as(_C_INT32_P),
+                        c_steps.ctypes.data_as(_C_INT32_P),
+                        c_in_corner.ctypes.data_as(_C_INT32_P),
+                    )
                 )
-            )
+            else:
+                rc = int(
+                    _C_LIB.train_ntuple_batch_c(
+                        int(n_chunk),
+                        int(max_steps) if max_steps is not None else 0,
+                        float(chunk_lr),
+                        float(gamma),
+                        float(lam),
+                        max(0.0, eps_s),
+                        max(0.0, eps_e),
+                        float(corner_shaping),
+                        ctypes.c_uint64(chunk_seed),
+                        len(active.tuples),
+                        active.backoff_split,
+                        active.max_exp,
+                        active._c_table_ptrs,
+                        active._c_tuple_lens,
+                        active._c_sym_shifts_ptr,
+                        c_scores.ctypes.data_as(_C_INT32_P),
+                        c_max_tiles.ctypes.data_as(_C_INT32_P),
+                        c_steps.ctypes.data_as(_C_INT32_P),
+                        c_in_corner.ctypes.data_as(_C_INT32_P),
+                    )
+                )
             if rc < 0:
                 raise RuntimeError("Native C train_ntuple_batch_c failed (memory allocation error).")
 
@@ -1434,9 +1531,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--layout",
-        choices=("6tuple_backoff", "6tuple", "compact"),
+        choices=tuple(NTUPLE_LAYOUTS.keys()),
         default=None,
-        help="N-tuple layout: '6tuple_backoff' (4x4-tuple coarse + 4x6-tuple fine, ~257 MB RAM), '6tuple' (~256 MB), or 'compact'.",
+        help="N-tuple layout: '6tuple_v2_backoff' (6x4 + 6x6, ~385.5 MB RAM), '6tuple_backoff' (~257 MB), '6tuple' (~256 MB), or 'compact'.",
     )
     parser.add_argument(
         "--no-c",

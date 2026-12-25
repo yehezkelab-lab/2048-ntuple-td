@@ -494,7 +494,7 @@ EXPORT double update_afterstate_c(
     );
 }
 
-EXPORT int train_ntuple_batch_c(
+static int train_ntuple_batch_internal(
     int num_episodes,
     int max_steps,
     double lr,
@@ -510,6 +510,9 @@ EXPORT int train_ntuple_batch_c(
     float *const *tables,
     const int *tuple_lens,
     const uint8_t *sym_shifts,
+    const uint64_t *initial_states,
+    int initial_states_count,
+    double replay_ratio,
     int32_t *out_scores,
     int32_t *out_max_tiles,
     int32_t *out_steps,
@@ -536,9 +539,16 @@ EXPORT int train_ntuple_batch_c(
     uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
     const double lam_clamped = lam < 0.0 ? 0.0 : (lam > 1.0 ? 1.0 : lam);
     const int denom_eps = num_episodes > 1 ? (num_episodes - 1) : 1;
+    const int use_replay = (initial_states != NULL && initial_states_count > 0 && replay_ratio > 0.0);
 
     for (int ep = 0; ep < num_episodes; ++ep) {
-        uint64_t bb = spawn_random_bb(spawn_random_bb(0ULL, &rng), &rng);
+        uint64_t bb;
+        if (use_replay && (replay_ratio >= 1.0 || rand_unit(&rng) < replay_ratio)) {
+            uint64_t ridx = xorshift64(&rng) % (uint64_t)initial_states_count;
+            bb = initial_states[ridx];
+        } else {
+            bb = spawn_random_bb(spawn_random_bb(0ULL, &rng), &rng);
+        }
         int32_t ep_score = 0;
         int32_t ep_steps = 0;
         int traj_len = 0;
@@ -655,6 +665,66 @@ EXPORT int train_ntuple_batch_c(
     free(afterstate_bbs);
     free(rewards_after);
     return num_episodes;
+}
+
+EXPORT int train_ntuple_batch_c(
+    int num_episodes,
+    int max_steps,
+    double lr,
+    double gamma,
+    double lam,
+    double epsilon_start,
+    double epsilon_end,
+    double corner_shaping,
+    uint64_t seed,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts,
+    int32_t *out_scores,
+    int32_t *out_max_tiles,
+    int32_t *out_steps,
+    int32_t *out_in_corner
+) {
+    return train_ntuple_batch_internal(
+        num_episodes, max_steps, lr, gamma, lam, epsilon_start, epsilon_end, corner_shaping,
+        seed, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts,
+        NULL, 0, 0.0, out_scores, out_max_tiles, out_steps, out_in_corner
+    );
+}
+
+EXPORT int train_ntuple_batch_replay_c(
+    int num_episodes,
+    int max_steps,
+    double lr,
+    double gamma,
+    double lam,
+    double epsilon_start,
+    double epsilon_end,
+    double corner_shaping,
+    uint64_t seed,
+    int num_tuples,
+    int backoff_split,
+    int max_exp,
+    float *const *tables,
+    const int *tuple_lens,
+    const uint8_t *sym_shifts,
+    const uint64_t *initial_states,
+    int initial_states_count,
+    double replay_ratio,
+    int32_t *out_scores,
+    int32_t *out_max_tiles,
+    int32_t *out_steps,
+    int32_t *out_in_corner
+) {
+    return train_ntuple_batch_internal(
+        num_episodes, max_steps, lr, gamma, lam, epsilon_start, epsilon_end, corner_shaping,
+        seed, num_tuples, backoff_split, max_exp, tables, tuple_lens, sym_shifts,
+        initial_states, initial_states_count, replay_ratio,
+        out_scores, out_max_tiles, out_steps, out_in_corner
+    );
 }
 
 #define EMAX_TT_BITS 19
