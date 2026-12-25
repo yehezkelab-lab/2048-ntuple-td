@@ -41,6 +41,7 @@ def summarize_benchmark_results(
     ntuple_endgame_16384: bool,
     adaptive_depth: bool,
     seed: int | None,
+    prob_cutoff: float = 0.0,
 ) -> dict[str, Any]:
     """Compute aggregate score, throughput, and tile reach-rate metrics."""
     if not results:
@@ -80,6 +81,8 @@ def summarize_benchmark_results(
         flags.append("--ntuple-endgame-16384")
     if adaptive_depth:
         flags.append("--adaptive-depth")
+    if float(prob_cutoff) > 0.0:
+        flags.append(f"--prob-cutoff {float(prob_cutoff)}")
 
     return {
         "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -88,6 +91,7 @@ def summarize_benchmark_results(
         "lookahead_depth": int(lookahead_depth),
         "ntuple_endgame_16384": bool(ntuple_endgame_16384),
         "adaptive_depth": bool(adaptive_depth),
+        "prob_cutoff": float(prob_cutoff),
         "seed": seed,
         "flags": " ".join(flags),
         "games": n_games,
@@ -140,6 +144,7 @@ def _run_games_with_8k4k_capture(
     lookahead_depth: int,
     ntuple_endgame_16384: bool,
     adaptive_depth: bool,
+    prob_cutoff: float = 0.0,
     seed: int | None,
     max_steps: int | None,
     max_saved_states: int,
@@ -160,6 +165,7 @@ def _run_games_with_8k4k_capture(
         while not env.is_game_over():
             if max_steps is not None and steps >= max_steps:
                 break
+            extra_kw = {"prob_cutoff": float(prob_cutoff)} if float(prob_cutoff) > 0.0 else {}
             action = choose_best_valid_action(
                 None,
                 board,
@@ -168,6 +174,7 @@ def _run_games_with_8k4k_capture(
                 ntuple_evaluator=active_ntuple,
                 ntuple_endgame_16384=ntuple_endgame_16384,
                 adaptive_depth=adaptive_depth,
+                **extra_kw,
             )
             if action is None:
                 break
@@ -215,6 +222,7 @@ def run_benchmark(
     lookahead_depth: int = 4,
     ntuple_endgame_16384: bool = True,
     adaptive_depth: bool = True,
+    prob_cutoff: float = 0.0,
     output_path: Path = DEFAULT_SUMMARY_PATH,
     max_steps: int | None = None,
     save_8k_4k_states: Path | None = None,
@@ -223,6 +231,8 @@ def run_benchmark(
     """Run N fast local games, summarize reach rates, and save JSON summary."""
     if games <= 0:
         raise ValueError("--games must be positive for benchmarking.")
+    if float(prob_cutoff) < 0.0:
+        raise ValueError("--prob-cutoff must be >= 0.0.")
     if max_saved_states <= 0:
         raise ValueError("--max-saved-states must be positive.")
     if not ntuple_weights.exists():
@@ -240,12 +250,14 @@ def run_benchmark(
             lookahead_depth=lookahead_depth,
             ntuple_endgame_16384=ntuple_endgame_16384,
             adaptive_depth=adaptive_depth,
+            prob_cutoff=float(prob_cutoff),
             seed=seed,
             max_steps=max_steps,
             max_saved_states=int(max_saved_states),
         )
     else:
         with tempfile.TemporaryDirectory(prefix="2048_bench_") as tmp_dir:
+            extra_kw = {"prob_cutoff": float(prob_cutoff)} if float(prob_cutoff) > 0.0 else {}
             results = run_fast_local_games(
                 games=games,
                 lookahead_depth=lookahead_depth,
@@ -256,6 +268,7 @@ def run_benchmark(
                 seed=seed,
                 max_steps=max_steps,
                 bests_dir=Path(tmp_dir),
+                **extra_kw,
             )
     wall_elapsed_s = time.perf_counter() - t0
 
@@ -267,6 +280,7 @@ def run_benchmark(
         ntuple_endgame_16384=ntuple_endgame_16384,
         adaptive_depth=adaptive_depth,
         seed=seed,
+        prob_cutoff=float(prob_cutoff),
     )
     if save_8k_4k_states is not None and captured_states is not None:
         save_8k_4k_states.parent.mkdir(parents=True, exist_ok=True)
@@ -312,6 +326,12 @@ def parse_args() -> argparse.Namespace:
         default=True,
     )
     parser.add_argument(
+        "--prob-cutoff",
+        type=float,
+        default=0.0,
+        help="Cumulative branch spawn probability cutoff in Expectimax chance nodes (0.0 disables override).",
+    )
+    parser.add_argument(
         "--output",
         "--summary-path",
         dest="output_path",
@@ -343,6 +363,7 @@ if __name__ == "__main__":
         lookahead_depth=args.lookahead_depth,
         ntuple_endgame_16384=args.ntuple_endgame_16384,
         adaptive_depth=args.adaptive_depth,
+        prob_cutoff=args.prob_cutoff,
         output_path=args.output_path,
         max_steps=args.max_steps,
         save_8k_4k_states=args.save_8k_4k_states,

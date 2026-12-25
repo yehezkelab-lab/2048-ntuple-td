@@ -1116,6 +1116,7 @@ static inline int resolve_effective_depth_and_boost(
     int max_cap,
     int endgame_depth5,
     int endgame_16384,
+    double prob_cutoff,
     int *out_root_empty,
     int *out_boost_16384
 ) {
@@ -1139,6 +1140,19 @@ static inline int resolve_effective_depth_and_boost(
         } else if (root_empty <= 6) {
             if (clamped_depth < 5) {
                 clamped_depth = 5;
+            }
+        }
+    }
+    /* When prob_cutoff pruning is enabled, allow deeper 16384+ endgame search without midgame slowdown. */
+    if (prob_cutoff > 0.0 && endgame_16384 != 0 && depth >= 4 && root_max_exp >= 14 && root_empty <= 4) {
+        boost_16384_active = 1;
+        if (root_empty <= 2 && depth >= 6 && max_cap >= 8) {
+            if (clamped_depth < 8) {
+                clamped_depth = 8;
+            }
+        } else if (max_cap >= 7) {
+            if (clamped_depth < 7) {
+                clamped_depth = 7;
             }
         }
     }
@@ -1191,14 +1205,18 @@ static inline double resolve_cprob_thresh(int clamped_depth, int root_empty, int
         if (root_empty == 3) {
             return 0.0025;
         }
-        return 0.0060;
+        if (root_empty <= 5) {
+            return 0.0060;
+        }
+        return 0.0150;
     }
     return 0.0;
 }
 
-EXPORT int expectimax_best_move_staged_c(
+static int expectimax_best_move_staged_impl(
     uint64_t bb,
     int depth,
+    int max_cap,
     double discount,
     uint32_t excluded_mask,
     double corner_shaping,
@@ -1206,6 +1224,7 @@ EXPORT int expectimax_best_move_staged_c(
     int endgame_16384,
     int num_stages,
     const NTupleStageC *stages,
+    double prob_cutoff,
     double *out_best_score
 ) {
     ensure_tables_init();
@@ -1219,14 +1238,19 @@ EXPORT int expectimax_best_move_staged_c(
     int root_empty = 0;
     int boost_16384_active = 0;
     int clamped_depth = resolve_effective_depth_and_boost(
-        bb, depth, 6, endgame_depth5, endgame_16384, &root_empty, &boost_16384_active
+        bb, depth, max_cap, endgame_depth5, endgame_16384, prob_cutoff, &root_empty, &boost_16384_active
     );
-    /* Every depth always terminates on a true afterstate (extra_plies is even: 0, 2, 4, 6, 8, 10). */
+    /* Every depth always terminates on a true afterstate (extra_plies is even: 0, 2, ..., 14). */
     int extra_plies = (clamped_depth - 1) * 2;
 
     next_emax_tt_gen();
 
-    double cprob_thresh = resolve_cprob_thresh(clamped_depth, root_empty, boost_16384_active);
+    double base_thresh = resolve_cprob_thresh(clamped_depth, root_empty, boost_16384_active);
+    double cprob_thresh = base_thresh;
+    if (prob_cutoff > 0.0) {
+        /* Keep early/mid-game (empty > 5) snappy by never loosening below baseline cutoff. */
+        cprob_thresh = (root_empty > 5 && base_thresh > prob_cutoff) ? base_thresh : prob_cutoff;
+    }
 
     int best_action = -1;
     double best_val = -1e300;
@@ -1253,6 +1277,63 @@ EXPORT int expectimax_best_move_staged_c(
         *out_best_score = best_action >= 0 ? best_val : 0.0;
     }
     return best_action;
+}
+
+EXPORT int expectimax_best_move_staged_c(
+    uint64_t bb,
+    int depth,
+    double discount,
+    uint32_t excluded_mask,
+    double corner_shaping,
+    int endgame_depth5,
+    int endgame_16384,
+    int num_stages,
+    const NTupleStageC *stages,
+    double *out_best_score
+) {
+    return expectimax_best_move_staged_impl(
+        bb,
+        depth,
+        6,
+        discount,
+        excluded_mask,
+        corner_shaping,
+        endgame_depth5,
+        endgame_16384,
+        num_stages,
+        stages,
+        0.0,
+        out_best_score
+    );
+}
+
+EXPORT int expectimax_best_move_staged_prob_c(
+    uint64_t bb,
+    int depth,
+    double discount,
+    uint32_t excluded_mask,
+    double corner_shaping,
+    int endgame_depth5,
+    int endgame_16384,
+    int num_stages,
+    const NTupleStageC *stages,
+    double prob_cutoff,
+    double *out_best_score
+) {
+    return expectimax_best_move_staged_impl(
+        bb,
+        depth,
+        8,
+        discount,
+        excluded_mask,
+        corner_shaping,
+        endgame_depth5,
+        endgame_16384,
+        num_stages,
+        stages,
+        prob_cutoff,
+        out_best_score
+    );
 }
 
 EXPORT int expectimax_best_move_staged_budget_c(
@@ -1283,7 +1364,7 @@ EXPORT int expectimax_best_move_staged_budget_c(
         int unused_empty = 0;
         int unused_boost = 0;
         int eff_depth = resolve_effective_depth_and_boost(
-            bb, depth, 6, endgame_depth5, endgame_16384, &unused_empty, &unused_boost
+            bb, depth, 6, endgame_depth5, endgame_16384, 0.0, &unused_empty, &unused_boost
         );
         int action = expectimax_best_move_staged_c(
             bb, depth, discount, excluded_mask, corner_shaping,
@@ -1303,7 +1384,7 @@ EXPORT int expectimax_best_move_staged_budget_c(
     int root_empty = 0;
     int boost_16384_active = 0;
     int max_depth = resolve_effective_depth_and_boost(
-        bb, depth, 8, endgame_depth5, endgame_16384, &root_empty, &boost_16384_active
+        bb, depth, 8, endgame_depth5, endgame_16384, 0.0, &root_empty, &boost_16384_active
     );
 
     int root_actions[4];

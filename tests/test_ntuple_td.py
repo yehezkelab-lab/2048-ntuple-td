@@ -1580,3 +1580,116 @@ def test_c_budgeted_id_tt_guard_across_depths_and_stage_boundaries() -> None:
     assert act_new in (2, 3)
     assert staged.last_depth_reached == 3
     assert val_new > 200000.0
+
+
+def test_c_prob_cutoff_pruning_and_depth7_8_cap() -> None:
+    """prob_cutoff prunes low-probability chance subtrees and unlocks depth 7/8 on 16384+ endgames."""
+    tight_16k = np.array(
+        [
+            [16384, 8192, 4096, 2048],
+            [1024, 512, 256, 128],
+            [64, 32, 16, 0],
+            [4, 2, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    bb_16k = board_to_exponents_bitboard(tight_16k)
+
+    ev = NTupleTDEvaluator(layout="compact", metadata={"gamma": 1.0, "corner_shaping": 0.0}, use_c=True)
+    rng = np.random.default_rng(77)
+    for tbl in ev.tables:
+        tbl[:] = rng.normal(loc=4000.0, scale=150.0, size=tbl.shape).astype(np.float32)
+
+    with pytest.raises(ValueError, match="prob_cutoff"):
+        ev.select_best_move_bitboard(bb_16k, depth=4, prob_cutoff=-0.01)
+
+    # prob_cutoff=0.0 matches legacy depth<=6 C call identically.
+    act_base, val_base = ev.select_best_move_bitboard(
+        bb_16k, depth=4, discount=1.0, deshape=False, endgame_16384=True, prob_cutoff=0.0
+    )
+    assert act_base in (0, 1, 2, 3)
+    assert np.isfinite(val_base)
+
+    # Extreme prob_cutoff=0.5 prunes depth=3 chance nodes down to 1-ply depth=2 leaf evals.
+    act_d2, val_d2 = ev.select_best_move_bitboard(
+        bb_16k, depth=2, discount=1.0, deshape=False, endgame_depth5=False, endgame_16384=False
+    )
+    act_p05, val_p05 = ev.select_best_move_bitboard(
+        bb_16k,
+        depth=3,
+        discount=1.0,
+        deshape=False,
+        endgame_depth5=False,
+        endgame_16384=False,
+        prob_cutoff=0.5,
+    )
+    assert (act_p05, val_p05) == (act_d2, pytest.approx(val_d2, rel=1e-6, abs=1e-4))
+
+    # Depth 7 & 8 execute cleanly on tight 16384+ boards when prob_cutoff > 0.0.
+    act_d7, val_d7 = ev.select_best_move_bitboard(
+        bb_16k, depth=7, discount=1.0, deshape=False, endgame_16384=True, prob_cutoff=0.002
+    )
+    act_d8, val_d8 = ev.select_best_move_bitboard(
+        bb_16k, depth=8, discount=1.0, deshape=False, endgame_16384=True, prob_cutoff=0.005
+    )
+    assert act_d7 in (0, 1, 2, 3) and np.isfinite(val_d7)
+    assert act_d8 in (0, 1, 2, 3) and np.isfinite(val_d8)
+
+
+def test_prob_cutoff_cli_and_adaptive_depth_cap(monkeypatch) -> None:
+    """--prob-cutoff defaults to 0.0 and unlocks adaptive depth 7/8 only for tight 16384+ boards."""
+    import scripts.benchmark_ntuple as bench_mod
+    import src.live_ui_agent as ui_mod
+
+    monkeypatch.setattr(sys, "argv", ["benchmark_ntuple.py"])
+    assert bench_mod.parse_args().prob_cutoff == 0.0
+    monkeypatch.setattr(sys, "argv", ["benchmark_ntuple.py", "--prob-cutoff", "0.001"])
+    assert bench_mod.parse_args().prob_cutoff == pytest.approx(0.001)
+
+    monkeypatch.setattr(sys, "argv", ["src.live_ui_agent", "--mode", "fast"])
+    assert ui_mod.parse_args().prob_cutoff == 0.0
+    monkeypatch.setattr(
+        sys, "argv", ["src.live_ui_agent", "--mode", "fast", "--prob-cutoff", "0.001"]
+    )
+    assert ui_mod.parse_args().prob_cutoff == pytest.approx(0.001)
+
+    sparse_16k = np.array(
+        [[16384, 8192, 4096, 2048], [1024, 512, 0, 0], [128, 0, 0, 0], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    empty4_16k = np.array(
+        [[16384, 8192, 4096, 2048], [1024, 512, 256, 128], [64, 32, 16, 8], [0, 0, 0, 0]],
+        dtype=np.int64,
+    )
+    empty2_16k = np.array(
+        [[16384, 8192, 4096, 2048], [1024, 512, 256, 128], [64, 32, 16, 8], [4, 2, 0, 0]],
+        dtype=np.int64,
+    )
+    # Empty > 5 keeps base depth fast even with higher cap.
+    assert ui_mod.choose_adaptive_depth(sparse_16k, base_depth=5, max_depth=8) == 5
+    # Tight 16384+ reaches 7/8 when cap is lifted.
+    assert ui_mod.choose_adaptive_depth(empty4_16k, base_depth=5, max_depth=8) == 7
+    assert ui_mod.choose_adaptive_depth(empty2_16k, base_depth=6, max_depth=8) == 8
+
+    seen: list[tuple[int, float]] = []
+
+    class _DummyProb:
+        def select_best_move_bitboard(self, _bb, *, depth: int = 3, prob_cutoff: float = 0.0, **_kw):
+            seen.append((depth, prob_cutoff))
+            return 0, 1.0
+
+    dummy = _DummyProb()
+    ui_mod.choose_best_valid_action(
+        None, empty4_16k, lookahead_depth=5, evaluator="ntuple", ntuple_evaluator=dummy, adaptive_depth=True
+    )
+    ui_mod.choose_best_valid_action(
+        None,
+        empty4_16k,
+        lookahead_depth=5,
+        evaluator="ntuple",
+        ntuple_evaluator=dummy,
+        adaptive_depth=True,
+        prob_cutoff=0.001,
+    )
+    assert seen == [(6, 0.0), (7, 0.001)]
+

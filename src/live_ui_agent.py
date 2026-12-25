@@ -772,6 +772,8 @@ def choose_adaptive_depth(
     )
     if eff_empty <= 3 and eff_max_tile >= 16384:
         return min(base + 2, cap)
+    if eff_empty <= 4 and eff_max_tile >= 16384 and cap > 6:
+        return min(max(base + 2, 7), cap)
     if eff_empty <= 5:
         return min(base + 1, cap)
     return min(base, cap)
@@ -791,6 +793,7 @@ def choose_best_valid_action(
     ntuple_endgame_depth5: bool = True,
     ntuple_endgame_16384: bool = False,
     adaptive_depth: bool = False,
+    prob_cutoff: float = 0.0,
     excluded_actions: set[int] | None = None,
     diagnostics_out: dict[str, Any] | None = None,
 ) -> int | None:
@@ -802,8 +805,12 @@ def choose_best_valid_action(
     if not valid_actions:
         return None
 
+    eff_prob_cutoff = float(prob_cutoff)
+    if eff_prob_cutoff < 0.0:
+        raise ValueError(f"prob_cutoff must be >= 0.0; got {prob_cutoff}")
+    adaptive_cap = 8 if (eff_prob_cutoff > 0.0 or int(lookahead_depth) > 6) else 6
     active_depth = (
-        choose_adaptive_depth(board, base_depth=lookahead_depth)
+        choose_adaptive_depth(board, base_depth=lookahead_depth, max_depth=adaptive_cap)
         if adaptive_depth
         else int(lookahead_depth)
     )
@@ -811,8 +818,9 @@ def choose_best_valid_action(
     if evaluator == "ntuple" and ntuple_evaluator is not None:
         from src.ntuple_td import board_to_exponents_bitboard
 
-        eff_depth = max(1, min(6, active_depth)) if active_depth > 0 else 1
+        eff_depth = max(1, min(adaptive_cap, active_depth)) if active_depth > 0 else 1
         bb = board_to_exponents_bitboard(board)
+        extra_kw = {"prob_cutoff": eff_prob_cutoff} if eff_prob_cutoff > 0.0 else {}
         action, _ = ntuple_evaluator.select_best_move_bitboard(
             bb,
             depth=eff_depth,
@@ -821,6 +829,7 @@ def choose_best_valid_action(
             deshape=ntuple_deshape,
             endgame_depth5=ntuple_endgame_depth5,
             endgame_16384=ntuple_endgame_16384,
+            **extra_kw,
         )
         if diagnostics_out is not None:
             diagnostics_out["evaluator"] = "ntuple"
@@ -879,6 +888,7 @@ class LiveTk2048App:
         ntuple_endgame_depth5: bool = True,
         ntuple_endgame_16384: bool = False,
         adaptive_depth: bool = False,
+        prob_cutoff: float = 0.0,
         seed: int | None = None,
         max_steps: int | None = None,
         auto_close: bool = False,
@@ -913,6 +923,7 @@ class LiveTk2048App:
         self.ntuple_endgame_depth5 = bool(ntuple_endgame_depth5)
         self.ntuple_endgame_16384 = bool(ntuple_endgame_16384)
         self.adaptive_depth = bool(adaptive_depth)
+        self.prob_cutoff = float(prob_cutoff)
         self.max_steps = max_steps
         self.auto_close = auto_close
         self.bests_dir = bests_dir
@@ -1185,6 +1196,7 @@ class LiveTk2048App:
                 ntuple_endgame_depth5=self.ntuple_endgame_depth5,
                 ntuple_endgame_16384=self.ntuple_endgame_16384,
                 adaptive_depth=self.adaptive_depth,
+                prob_cutoff=self.prob_cutoff,
                 excluded_actions=self.excluded_actions,
                 diagnostics_out=step_diag,
             )
@@ -1577,6 +1589,7 @@ def run_browser_ui_agent(
     ntuple_endgame_depth5: bool = True,
     ntuple_endgame_16384: bool = False,
     adaptive_depth: bool = False,
+    prob_cutoff: float = 0.0,
     headless: bool = False,
     auto_close: bool = False,
     hold_on_game_over: bool = True,
@@ -1750,6 +1763,7 @@ def run_browser_ui_agent(
                         ntuple_endgame_depth5=ntuple_endgame_depth5,
                         ntuple_endgame_16384=ntuple_endgame_16384,
                         adaptive_depth=adaptive_depth,
+                        prob_cutoff=prob_cutoff,
                         excluded_actions=excluded,
                         diagnostics_out=step_diag,
                     )
@@ -1884,6 +1898,7 @@ def run_fast_local_games(
     ntuple_endgame_depth5: bool = True,
     ntuple_endgame_16384: bool = False,
     adaptive_depth: bool = False,
+    prob_cutoff: float = 0.0,
     seed: int | None = None,
     max_steps: int | None = None,
     bests_dir: Path = DEFAULT_BESTS_DIR,
@@ -1940,6 +1955,7 @@ def run_fast_local_games(
                 ntuple_endgame_depth5=ntuple_endgame_depth5,
                 ntuple_endgame_16384=ntuple_endgame_16384,
                 adaptive_depth=adaptive_depth,
+                prob_cutoff=prob_cutoff,
                 diagnostics_out=step_diag,
             )
             boost_tracker.record(step_diag)
@@ -2173,7 +2189,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--adaptive-depth",
         action="store_true",
-        help="Dynamically bump lookahead_depth when empty cells drop (<=5 -> base+1; <=3 with max_tile>=16384 -> min(base+2, 6)).",
+        help="Dynamically bump lookahead_depth when empty cells drop (<=5 -> base+1; <=3 with max_tile>=16384 -> min(base+2, 6 or 8 with --prob-cutoff)).",
+    )
+    parser.add_argument(
+        "--prob-cutoff",
+        type=float,
+        default=0.0,
+        help="Cumulative branch spawn probability cutoff in Expectimax chance nodes (0.0 disables override).",
     )
     parser.add_argument(
         "--render-showcase",
@@ -2216,6 +2238,7 @@ if __name__ == "__main__":
             ntuple_endgame_depth5=ntuple_endgame_depth5,
             ntuple_endgame_16384=ntuple_endgame_16384,
             adaptive_depth=adaptive_depth,
+            prob_cutoff=args.prob_cutoff,
             seed=args.seed,
             max_steps=args.max_steps,
             auto_close=args.auto_close,
@@ -2236,6 +2259,7 @@ if __name__ == "__main__":
             ntuple_endgame_depth5=ntuple_endgame_depth5,
             ntuple_endgame_16384=ntuple_endgame_16384,
             adaptive_depth=adaptive_depth,
+            prob_cutoff=args.prob_cutoff,
             seed=args.seed,
             max_steps=args.max_steps,
             bests_dir=args.bests_dir,
@@ -2256,6 +2280,7 @@ if __name__ == "__main__":
                 ntuple_endgame_depth5=ntuple_endgame_depth5,
                 ntuple_endgame_16384=ntuple_endgame_16384,
                 adaptive_depth=adaptive_depth,
+                prob_cutoff=args.prob_cutoff,
                 headless=args.headless,
                 auto_close=args.auto_close,
                 hold_on_game_over=args.hold_on_game_over,

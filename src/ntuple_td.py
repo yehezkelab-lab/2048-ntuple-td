@@ -142,6 +142,22 @@ def _load_c_backend(dll_path: Path = DEFAULT_C_DLL_PATH) -> ctypes.CDLL | None:
             ]
             lib.expectimax_best_move_staged_c.restype = ctypes.c_int
 
+        if hasattr(lib, "expectimax_best_move_staged_prob_c"):
+            lib.expectimax_best_move_staged_prob_c.argtypes = [
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_double,
+                ctypes.c_uint32,
+                ctypes.c_double,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(NTupleStageC),
+                ctypes.c_double,
+                _C_DOUBLE_P,
+            ]
+            lib.expectimax_best_move_staged_prob_c.restype = ctypes.c_int
+
         if hasattr(lib, "expectimax_best_move_staged_budget_c"):
             lib.expectimax_best_move_staged_budget_c.argtypes = [
                 ctypes.c_uint64,
@@ -554,8 +570,12 @@ class NTupleTDEvaluator:
         endgame_16384: bool = False,
         time_budget_ms: float = 0.0,
         node_budget: int = 0,
+        prob_cutoff: float = 0.0,
     ) -> tuple[int, float]:
-        """Select best valid move via C afterstate Expectimax (depth 1..6) with optional budget & Python fallback."""
+        """Select best valid move via C afterstate Expectimax (depth 1..8) with optional budget/prob_cutoff & Python fallback."""
+        eff_prob_cutoff = float(prob_cutoff)
+        if eff_prob_cutoff < 0.0:
+            raise ValueError(f"prob_cutoff must be >= 0.0; got {prob_cutoff}")
         use_staged_c = bool(
             self._stages
             and self._c_stages_arr is not None
@@ -577,8 +597,19 @@ class NTupleTDEvaluator:
                 or (not self._stages and self._c_single_stage_arr is not None)
             )
         )
+        use_prob_c = bool(
+            not has_budget
+            and (eff_prob_cutoff > 0.0 or int(depth) > 6)
+            and self.using_c_backend
+            and _C_LIB is not None
+            and hasattr(_C_LIB, "expectimax_best_move_staged_prob_c")
+            and (
+                (self._stages and self._c_stages_arr is not None and self._c_stage_count > 0)
+                or (not self._stages and self._c_single_stage_arr is not None)
+            )
+        )
         root_ev = self._resolve_active_evaluator(bb)
-        if not use_staged_c and not use_budget_c and root_ev is not self:
+        if not use_staged_c and not use_budget_c and not use_prob_c and root_ev is not self:
             return root_ev.select_best_move_bitboard(
                 bb,
                 depth=depth,
@@ -590,6 +621,7 @@ class NTupleTDEvaluator:
                 endgame_16384=endgame_16384,
                 time_budget_ms=time_budget_ms,
                 node_budget=node_budget,
+                prob_cutoff=prob_cutoff,
             )
         excluded_mask = 0
         if excluded_actions:
@@ -597,7 +629,7 @@ class NTupleTDEvaluator:
                 if 0 <= int(act) < 4:
                     excluded_mask |= 1 << int(act)
 
-        param_ev = root_ev if (use_staged_c or use_budget_c) else self
+        param_ev = root_ev if (use_staged_c or use_budget_c or use_prob_c) else self
         eff_discount = (
             float(discount)
             if discount is not None
@@ -636,6 +668,27 @@ class NTupleTDEvaluator:
                 )
             )
             self.last_depth_reached = int(depth_reached.value)
+            return action, float(best_score.value)
+
+        if use_prob_c and _C_LIB is not None:
+            best_score = ctypes.c_double(0.0)
+            c_stages = self._c_stages_arr if self._stages else self._c_single_stage_arr
+            c_count = self._c_stage_count if self._stages else 1
+            action = int(
+                _C_LIB.expectimax_best_move_staged_prob_c(
+                    ctypes.c_uint64(bb),
+                    int(depth),
+                    eff_discount,
+                    ctypes.c_uint32(excluded_mask),
+                    float(eff_corner_shaping),
+                    1 if endgame_depth5 else 0,
+                    1 if endgame_16384 else 0,
+                    c_count,
+                    c_stages,
+                    eff_prob_cutoff,
+                    ctypes.byref(best_score),
+                )
+            )
             return action, float(best_score.value)
 
         if use_staged_c and _C_LIB is not None:
