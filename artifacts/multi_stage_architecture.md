@@ -42,7 +42,20 @@ Each stage remains a standard `NTupleTDEvaluator` `.npz` + `.json` file (`table_
 2. **`4096` stage (`4096 <= max_tile < 8192`):** Collect `4096+2048` starting bitboards (analogous to `scripts/collect_endgame_states.py`), fine-tune a copy of `2m5` with `--target-depth 2` or `3` and low LR (`0.0005 -> 0.0002`), terminating or locking updates once `8192` is reached (or via `4096`-stage linked routing).
 3. **`8192+` stage (`max_tile >= 8192`):** Fine-tune a copy of `2m5` on `models/endgame_8k_states.npy` (and `>=16384` states) with `--target-depth 2/3`.
 4. **C-level enhancement (`f3778bc` landed):** `expectimax_best_move_staged_c` routes base + stage table pointers directly inside Expectimax leaf evaluation with `<1%` overhead (`+0.54%` at `e=2`, `+0.92%` at `e=3`).
-5. **Empirical `>= 8192` mixed-replay candidates (by seed & regime):**
-   - `2m5` baseline: `seed=100` 20g `d=4` `0/20` (`65.36 moves/s`); `seed=200` 50g `d=5` `2/50` (`conv_8k_to_16k=5.26%`, `31.82 moves/s`).
-   - `staged_replay` (29k replay buffer): `seed=100` 20g `d=4` `1/20` (`conv_8k_to_16k=6.67%`).
-   - `staged_r48k` (48k replay buffer): `seed=100` 20g `d=4` `2/20` (`conv_8k_to_16k=13.33%`); `seed=200` 50g `d=5` `3/50` (`conv_8k_to_16k=7.89%`, `40.12 moves/s`, with throughput primarily from `perf/c-expectimax-tt-ordering` `2708056` and `<1%` overhead from `f3778bc`). `2m5` remains the default baseline.
+5. **Empirical `>= 8192` & `v2` candidates (by seed & regime):**
+   All runs below use `--ntuple-endgame-16384 --adaptive-depth`.
+
+   | Checkpoint / Candidate | Regime (`seed`, `games`, `depth`) | Avg Score | Median Score | `>= 8192` | `>= 16384` | `conv_8k_to_16k` | Throughput | Notes |
+   | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+   | `2m5` Baseline (`v1.0.0`, [bests/benchmark_summary.json](../bests/benchmark_summary.json)) | `seed=100`, `20g`, `d=4` | `143,491.8` | `167,330.0` | `15/20` (`75.0%`) | `0/20` (`0.0%`) | `0/15` (`0.00%`) | `65.36 moves/s` | Protected `6tuple_backoff` baseline (`min: 71,076`, `max: 177,324`) |
+   | `staged_replay` (experimental, 29k buffer, Py root) | `seed=100`, `20g`, `d=4` | `131,974.0` | `131,746.0` | `15/20` (`75.0%`) | `1/20` (`5.0%`) | `1/15` (`6.67%`) | `77.52 moves/s` | Python-root stage routing |
+   | `staged_r48k` (experimental, 48k buffer, C leaf) | `seed=100`, `20g`, `d=4` | `146,834.4` | `147,090.0` | `15/20` (`75.0%`) | `2/20` (`10.0%`) | `2/15` (`13.33%`) | `77.31 moves/s` | `2m5` `<8192`, replay-tuned `>=8192` |
+   | `ntuple_v2_ckpt_2m` (`6tuple_v2_backoff`, `v2.0-ntuple-2m`) | `seed=100`, `20g`, `d=4` | **`189,234.0`** | **`175,284.0`** | `16/20` (`80.0%`) | **`7/20` (`35.0%`)** | **`7/16` (`43.75%`)** | `48.40 moves/s` | `max: 333,868`, `6×4 + 6×6` (`385.5 MB`) |
+   | `ntuple_v2_ckpt_3m_2m_staged` (`seed=100`-only experiment) | `seed=100`, `20g`, `d=4` | `182,957.6` | `168,528.0` | **`19/20` (`95.0%`)** | `5/20` (`25.0%`) | `5/19` (`26.32%`) | `50.89 moves/s` | `<8192`: `3m_stable`, `>=8192`: `2m`, `max: 337,064` |
+   | `2m5` Baseline | `seed=200`, `50g`, `d=4` | `142,230.3` | `157,052.0` | `38/50` (`76.0%`) | `2/50` (`4.0%`) | `2/38` (`5.26%`) | `62.68 moves/s` | Out-of-sample `d=4` reference |
+   | `2m5` Baseline (pre-PR1 C) | `seed=200`, `50g`, `d=5` | `144,801.7` | `166,230.0` | `38/50` (`76.0%`) | `2/50` (`4.0%`) | `2/38` (`5.26%`) | `31.82 moves/s` | Pre-PR1 C throughput reference |
+   | `staged_r48k` (experimental, 48k buffer, C leaf) | `seed=200`, `50g`, `d=5` | `141,545.4` | `153,554.0` | `38/50` (`76.0%`) | `3/50` (`6.0%`) | `3/38` (`7.89%`) | **`40.12 moves/s`** | Speedup primarily from `perf/c-expectimax-tt-ordering` (`2708056`); `<1%` from `f3778bc` |
+   | `ntuple_v2_ckpt_2m` (`6tuple_v2_backoff`, `v2.0-ntuple-2m`) | `seed=200`, `50g`, `d=5` | **`178,514.0`** | **`173,232.0`** | **`46/50` (`92.0%`)** | **`10/50` (`20.0%`)** | **`10/46` (`21.74%`)** | `28.48 moves/s` | **`max: 336,860`**, `min: 76,484` |
+
+   - **C Expectimax & Release Notes:** The jump from `31.82` to `40.12 moves/s` (`+26.1%`) on `6tuple_backoff` reflects `perf/c-expectimax-tt-ordering` (`2708056`: quantized-`cprob` TT caching, inline `p4` pruning skip, and 1-ply move ordering), whereas the multi-stage C leaf router (`f3778bc`) itself adds `<1%` overhead (`+0.54%` at `empty=2`, `+0.92%` at `empty=3`). Follow-up `empty <= 2` budgeted iterative deepening cap lives on `perf/c-id-empty2-cap`, and `6tuple_v2_backoff` training layout support lives on `feat/ntuple-v2-multistage` (while `main` loads exported `ntuple_v2_ckpt_2m` checkpoints directly via `.json` metadata).
+   - **Legacy `v1.0.0` `2m5` Baseline Fetch:** `.\scripts\setup_weights.ps1` fetches `v1.0.0` (`ntuple_td_6t_backoff_g1_2m5.*`), and `python scripts\benchmark_ntuple.py --games 20 --seed 100` reproduces [bests/benchmark_summary.json](../bests/benchmark_summary.json). `2m5` remains the protected legacy baseline while `ntuple_v2_ckpt_2m` (`v2.0-ntuple-2m`) is the recommended release model.
