@@ -9,6 +9,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 import threading
 import time
@@ -781,23 +782,107 @@ def save_eval_board_screenshot(
     return screenshot_path
 
 
+def _resolve_screenshots_dir(
+    bests_dir: Path,
+    screenshots_dir: Path | None,
+) -> Path:
+    if screenshots_dir is not None:
+        return Path(screenshots_dir)
+    if Path(bests_dir) == DEFAULT_BESTS_DIR:
+        return DEFAULT_SCREENSHOTS_DIR
+    return Path(bests_dir) / "screenshots"
+
+
+def _mirror_png_to_bests_screenshots(
+    src_path: Path,
+    *,
+    bests_dir: Path,
+    filename: str | None = None,
+) -> Path | None:
+    src = Path(src_path)
+    if not src.exists():
+        return None
+    bests_shots_dir = Path(bests_dir) / "screenshots"
+    if src.parent.resolve() == bests_shots_dir.resolve():
+        return src
+    bests_shots_dir.mkdir(parents=True, exist_ok=True)
+    dst = bests_shots_dir / (filename if filename is not None else src.name)
+    if dst.exists():
+        dst = _format_board_screenshot_path(prefix=dst.stem, screenshots_dir=bests_shots_dir)
+    shutil.copy2(src, dst)
+    return dst
+
+
+def _save_board_png_to_dirs(
+    board: np.ndarray | list[list[int]],
+    *,
+    prefix: str,
+    score: int,
+    best_score: int,
+    bests_dir: Path,
+    screenshots_dir: Path,
+) -> Path:
+    """Save a lossless 2x original-CSS board-only PNG to screenshots_dir and <bests_dir>/screenshots/."""
+    primary = _format_board_screenshot_path(prefix=prefix, screenshots_dir=screenshots_dir)
+    render_original_board_only_png(
+        board,
+        score=int(score),
+        best_score=max(int(score), int(best_score)),
+        output_path=primary,
+    )
+    _mirror_png_to_bests_screenshots(primary, bests_dir=bests_dir)
+    return primary
+
+
 def resolve_ntuple_evaluator(
     evaluator: str = "hybrid",
     ntuple_weights_path: Path | None = None,
     ntuple_evaluator: NTupleTDEvaluator | None = None,
+    *,
+    ntuple_stage_8k_path: Path | None = None,
+    ntuple_stage_16k_path: Path | None = None,
 ) -> tuple[str, NTupleTDEvaluator | None]:
-    """Resolve optional N-tuple TD evaluator with graceful fallback when weights are missing."""
+    """Resolve optional N-tuple TD evaluator (+ optional staged checkpoints) with graceful fallback."""
     if evaluator != "ntuple":
         return "hybrid", None
+
+    def _attach_cli_stages(base_ev: NTupleTDEvaluator) -> NTupleTDEvaluator:
+        requested: list[tuple[int, Path]] = []
+        if ntuple_stage_8k_path is not None:
+            requested.append((8192, Path(ntuple_stage_8k_path)))
+        if ntuple_stage_16k_path is not None:
+            requested.append((16384, Path(ntuple_stage_16k_path)))
+        if not requested:
+            return base_ev
+
+        merged: dict[int, NTupleTDEvaluator] = {
+            (1 << min_exp): stage_ev for min_exp, stage_ev in getattr(base_ev, "_stages", [])
+        }
+        for min_tile, raw_path in requested:
+            p = Path(raw_path)
+            if p.suffix != ".npz":
+                p = p.with_suffix(".npz")
+            if p.exists():
+                stage_ev = NTupleTDEvaluator.load(p, _load_endgame=False)
+                merged[int(min_tile)] = stage_ev
+                print(f"Loaded N-tuple stage >= {min_tile}: {p}")
+            else:
+                print(
+                    f"N-tuple stage >= {min_tile} not found at {p}; falling back gracefully."
+                )
+        if merged:
+            base_ev.attach_stages(list(merged.items()))
+        return base_ev
+
     if ntuple_evaluator is not None:
-        return "ntuple", ntuple_evaluator
+        return "ntuple", _attach_cli_stages(ntuple_evaluator)
     weights_path = ntuple_weights_path or DEFAULT_NTUPLE_WEIGHTS_PATH
     if weights_path.suffix != ".npz":
         weights_path = weights_path.with_suffix(".npz")
     if weights_path.exists():
         loaded = NTupleTDEvaluator.load(weights_path)
         print(f"Loaded N-tuple TD weights: {weights_path}")
-        return "ntuple", loaded
+        return "ntuple", _attach_cli_stages(loaded)
     print(
         f"N-tuple weights not found at {weights_path}; falling back to hybrid evaluator."
     )
@@ -869,6 +954,8 @@ def choose_adaptive_depth(
         (int(arr.max()) if arr.size > 0 else 0) if max_tile is None else int(max_tile)
     )
     if eff_empty <= 3 and eff_max_tile >= 16384:
+        if cap >= 8 and eff_empty <= 2 and base >= 5:
+            return min(max(base + 2, 8), cap)
         return min(base + 2, cap)
     if eff_empty <= 4 and eff_max_tile >= 16384 and cap > 6:
         return min(max(base + 2, 7), cap)
@@ -981,6 +1068,8 @@ class LiveTk2048App:
         ppo_endgame_scale: float = 1.0,
         evaluator: str = "hybrid",
         ntuple_weights_path: Path | None = None,
+        ntuple_stage_8k_path: Path | None = None,
+        ntuple_stage_16k_path: Path | None = None,
         ntuple_evaluator: NTupleTDEvaluator | None = None,
         ntuple_deshape: bool = True,
         ntuple_endgame_depth5: bool = True,
@@ -995,7 +1084,11 @@ class LiveTk2048App:
         screenshots_dir: Path | None = None,
     ) -> None:
         self.evaluator, self.ntuple_evaluator = resolve_ntuple_evaluator(
-            evaluator, ntuple_weights_path, ntuple_evaluator
+            evaluator,
+            ntuple_weights_path,
+            ntuple_evaluator,
+            ntuple_stage_8k_path=ntuple_stage_8k_path,
+            ntuple_stage_16k_path=ntuple_stage_16k_path,
         )
         if model is None:
             active_reloader = reloader or ModelReloader(explicit_path=model_path)
@@ -1028,15 +1121,7 @@ class LiveTk2048App:
         self.auto_close = auto_close
         self.bests_dir = bests_dir
         self.screenshot_tile = int(screenshot_tile)
-        self.screenshots_dir = (
-            screenshots_dir
-            if screenshots_dir is not None
-            else (
-                DEFAULT_SCREENSHOTS_DIR
-                if Path(bests_dir) == DEFAULT_BESTS_DIR
-                else Path(bests_dir) / "screenshots"
-            )
-        )
+        self.screenshots_dir = _resolve_screenshots_dir(bests_dir, screenshots_dir)
         self._seen_board_shots: set[int] = set()
 
         self.engine = Env2048(seed=seed)
@@ -1197,14 +1282,13 @@ class LiveTk2048App:
             for target_t in shot_targets:
                 if cur_max >= target_t and target_t not in self._seen_board_shots:
                     self._seen_board_shots.add(target_t)
-                    out_p = _format_board_screenshot_path(
-                        prefix=f"board_{cur_max}",
-                        screenshots_dir=self.screenshots_dir,
-                    )
-                    render_original_board_only_png(
+                    _save_board_png_to_dirs(
                         self.engine.board,
+                        prefix=f"board_{cur_max}",
                         score=int(self.engine.score),
-                        output_path=out_p,
+                        best_score=int(self.engine.score),
+                        bests_dir=self.bests_dir,
+                        screenshots_dir=self.screenshots_dir,
                     )
         else:
             self.noop_attempts += 1
@@ -1297,14 +1381,13 @@ class LiveTk2048App:
                 board=self.engine.board,
             )
             if self.saved_screenshot is not None:
-                rec_out = _format_board_screenshot_path(
-                    prefix=f"board_record_{int(self.engine.score)}_max_{max_tile}",
-                    screenshots_dir=self.screenshots_dir,
-                )
-                render_original_board_only_png(
+                _save_board_png_to_dirs(
                     self.engine.board,
+                    prefix=f"board_record_{int(self.engine.score)}_max_{max_tile}",
                     score=int(self.engine.score),
-                    output_path=rec_out,
+                    best_score=int(self.engine.score),
+                    bests_dir=self.bests_dir,
+                    screenshots_dir=self.screenshots_dir,
                 )
             print(
                 f"Tk Live UI finished -> Score: {self.engine.score} | "
@@ -1720,6 +1803,8 @@ def run_browser_ui_agent(
     ppo_endgame_scale: float = 1.0,
     evaluator: str = "hybrid",
     ntuple_weights_path: Path | None = None,
+    ntuple_stage_8k_path: Path | None = None,
+    ntuple_stage_16k_path: Path | None = None,
     ntuple_evaluator: NTupleTDEvaluator | None = None,
     ntuple_deshape: bool = True,
     ntuple_endgame_depth5: bool = True,
@@ -1738,15 +1823,7 @@ def run_browser_ui_agent(
     reloader: ModelReloader | None = None,
 ) -> list[dict[str, Any]]:
     """Connect Playwright to a live browser 2048 UI, playing consecutive games."""
-    eff_screenshots_dir = (
-        screenshots_dir
-        if screenshots_dir is not None
-        else (
-            DEFAULT_SCREENSHOTS_DIR
-            if Path(bests_dir) == DEFAULT_BESTS_DIR
-            else Path(bests_dir) / "screenshots"
-        )
-    )
+    eff_screenshots_dir = _resolve_screenshots_dir(bests_dir, screenshots_dir)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -1759,7 +1836,11 @@ def run_browser_ui_agent(
         ) from exc
 
     active_eval, active_ntuple = resolve_ntuple_evaluator(
-        evaluator, ntuple_weights_path, ntuple_evaluator
+        evaluator,
+        ntuple_weights_path,
+        ntuple_evaluator,
+        ntuple_stage_8k_path=ntuple_stage_8k_path,
+        ntuple_stage_16k_path=ntuple_stage_16k_path,
     )
     active_reloader = reloader or ModelReloader(
         explicit_path=model_path,
@@ -1791,7 +1872,7 @@ def run_browser_ui_agent(
                     "(or run instant local GUI with --mode tk)."
                 )
 
-            page = browser.new_page(viewport={"width": 640, "height": 760})
+            page = browser.new_page(viewport={"width": 640, "height": 760}, device_scale_factor=2)
             _open_or_redirect_game_page(page, target_url)
             page.evaluate(_HUD_INJECT_JS)
             page.evaluate(f"window.__agentControl.delayMs = {int(delay * 1000)};")
@@ -1967,6 +2048,10 @@ def run_browser_ui_agent(
                                 tile_value=max_tile,
                                 screenshots_dir=eff_screenshots_dir,
                             )
+                            if board_screenshot_path is not None:
+                                _mirror_png_to_bests_screenshots(
+                                    board_screenshot_path, bests_dir=bests_dir
+                                )
                             if board_screenshot_path is not None and stop_on_screenshot:
                                 stop_requested = True
                                 break
@@ -1981,11 +2066,13 @@ def run_browser_ui_agent(
                                     or board_screenshot_path is not None
                                 )
                             ):
-                                capture_browser_board_screenshot(
+                                hi_shot = capture_browser_board_screenshot(
                                     page,
                                     tile_value=max_tile,
                                     screenshots_dir=eff_screenshots_dir,
                                 )
+                                if hi_shot is not None:
+                                    _mirror_png_to_bests_screenshots(hi_shot, bests_dir=bests_dir)
                                 seen_milestones.add(hi_tile)
 
                 elapsed = max(1e-6, time.perf_counter() - start_time)
@@ -2002,15 +2089,13 @@ def run_browser_ui_agent(
                     board=board,
                 )
                 if saved_shot is not None and not stop_requested:
-                    rec_out = _format_board_screenshot_path(
-                        prefix=f"board_record_{score}_max_{max_tile}",
-                        screenshots_dir=eff_screenshots_dir,
-                    )
-                    render_original_board_only_png(
+                    _save_board_png_to_dirs(
                         board,
+                        prefix=f"board_record_{score}_max_{max_tile}",
                         score=score,
                         best_score=score,
-                        output_path=rec_out,
+                        bests_dir=bests_dir,
+                        screenshots_dir=eff_screenshots_dir,
                     )
                 print(
                     f"Browser Live UI (game {game_idx}/{total_label}) finished -> "
@@ -2066,6 +2151,8 @@ def run_fast_local_games(
     ppo_endgame_scale: float = 1.0,
     evaluator: str = "hybrid",
     ntuple_weights_path: Path | None = None,
+    ntuple_stage_8k_path: Path | None = None,
+    ntuple_stage_16k_path: Path | None = None,
     ntuple_evaluator: NTupleTDEvaluator | None = None,
     ntuple_deshape: bool = True,
     ntuple_endgame_depth5: bool = True,
@@ -2080,17 +2167,13 @@ def run_fast_local_games(
     reloader: ModelReloader | None = None,
 ) -> list[dict[str, Any]]:
     """Run fast local 2048 games with checkpoint hot-reload and save bests/."""
-    eff_screenshots_dir = (
-        screenshots_dir
-        if screenshots_dir is not None
-        else (
-            DEFAULT_SCREENSHOTS_DIR
-            if Path(bests_dir) == DEFAULT_BESTS_DIR
-            else Path(bests_dir) / "screenshots"
-        )
-    )
+    eff_screenshots_dir = _resolve_screenshots_dir(bests_dir, screenshots_dir)
     active_eval, active_ntuple = resolve_ntuple_evaluator(
-        evaluator, ntuple_weights_path, ntuple_evaluator
+        evaluator,
+        ntuple_weights_path,
+        ntuple_evaluator,
+        ntuple_stage_8k_path=ntuple_stage_8k_path,
+        ntuple_stage_16k_path=ntuple_stage_16k_path,
     )
     active_reloader = reloader or ModelReloader(
         explicit_path=model_path,
@@ -2170,14 +2253,13 @@ def run_fast_local_games(
                 for target_t in shot_targets:
                     if cur_max >= target_t and target_t not in seen_board_shots:
                         seen_board_shots.add(target_t)
-                        shot_out = _format_board_screenshot_path(
-                            prefix=f"board_{cur_max}",
-                            screenshots_dir=eff_screenshots_dir,
-                        )
-                        render_original_board_only_png(
+                        _save_board_png_to_dirs(
                             board,
+                            prefix=f"board_{cur_max}",
                             score=int(env.score),
-                            output_path=shot_out,
+                            best_score=int(env.score),
+                            bests_dir=bests_dir,
+                            screenshots_dir=eff_screenshots_dir,
                         )
 
         elapsed = max(1e-6, time.perf_counter() - start_time)
@@ -2211,14 +2293,13 @@ def run_fast_local_games(
             board=board,
         )
         if saved_shot is not None:
-            rec_shot_out = _format_board_screenshot_path(
-                prefix=f"board_record_{score}_max_{max_tile}",
-                screenshots_dir=eff_screenshots_dir,
-            )
-            render_original_board_only_png(
+            _save_board_png_to_dirs(
                 board,
+                prefix=f"board_record_{score}_max_{max_tile}",
                 score=score,
-                output_path=rec_shot_out,
+                best_score=score,
+                bests_dir=bests_dir,
+                screenshots_dir=eff_screenshots_dir,
             )
         print(
             f"Fast Local (game {game_idx}/{total_label}) -> "
@@ -2382,6 +2463,18 @@ def parse_args() -> argparse.Namespace:
         help="Optional path to saved N-tuple TD weights (.npz) used with --evaluator ntuple.",
     )
     parser.add_argument(
+        "--ntuple-stage-8k",
+        type=Path,
+        default=None,
+        help="Optional N-tuple checkpoint (.npz) used for boards with max_tile >= 8192.",
+    )
+    parser.add_argument(
+        "--ntuple-stage-16k",
+        type=Path,
+        default=None,
+        help="Optional N-tuple checkpoint (.npz) used for boards with max_tile >= 16384.",
+    )
+    parser.add_argument(
         "--no-ntuple-deshape",
         action="store_true",
         help="Disable +phi corner de-shaping at inference when using --evaluator ntuple.",
@@ -2444,6 +2537,8 @@ if __name__ == "__main__":
             ppo_endgame_scale=args.ppo_endgame_scale,
             evaluator=args.evaluator,
             ntuple_weights_path=args.ntuple_weights,
+            ntuple_stage_8k_path=args.ntuple_stage_8k,
+            ntuple_stage_16k_path=args.ntuple_stage_16k,
             ntuple_deshape=ntuple_deshape,
             ntuple_endgame_depth5=ntuple_endgame_depth5,
             ntuple_endgame_16384=ntuple_endgame_16384,
@@ -2467,6 +2562,8 @@ if __name__ == "__main__":
             ppo_endgame_scale=args.ppo_endgame_scale,
             evaluator=args.evaluator,
             ntuple_weights_path=args.ntuple_weights,
+            ntuple_stage_8k_path=args.ntuple_stage_8k,
+            ntuple_stage_16k_path=args.ntuple_stage_16k,
             ntuple_deshape=ntuple_deshape,
             ntuple_endgame_depth5=ntuple_endgame_depth5,
             ntuple_endgame_16384=ntuple_endgame_16384,
@@ -2490,6 +2587,8 @@ if __name__ == "__main__":
                 ppo_endgame_scale=args.ppo_endgame_scale,
                 evaluator=args.evaluator,
                 ntuple_weights_path=args.ntuple_weights,
+                ntuple_stage_8k_path=args.ntuple_stage_8k,
+                ntuple_stage_16k_path=args.ntuple_stage_16k,
                 ntuple_deshape=ntuple_deshape,
                 ntuple_endgame_depth5=ntuple_endgame_depth5,
                 ntuple_endgame_16384=ntuple_endgame_16384,

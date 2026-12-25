@@ -1744,3 +1744,75 @@ def test_6tuple_v2_backoff_layout_c_parity_and_replay_c(tmp_path: Path) -> None:
     )
     assert summary["episodes"] == 20
     assert summary["best_max_tile"] >= 8192
+
+
+def test_cli_staged_routing_and_missing_stage_fallback(monkeypatch, tmp_path: Path) -> None:
+    """CLI --ntuple-stage-8k / --ntuple-stage-16k attach stages cleanly and fall back when absent."""
+    import scripts.benchmark_ntuple as bench_mod
+    import src.live_ui_agent as ui_mod
+
+    base = NTupleTDEvaluator(layout="compact", metadata={"gamma": 1.0, "corner_shaping": 0.0}, use_c=True)
+    stage8 = NTupleTDEvaluator(layout="compact", metadata={"gamma": 1.0, "corner_shaping": 0.0}, use_c=True)
+    stage16 = NTupleTDEvaluator(layout="compact", metadata={"gamma": 1.0, "corner_shaping": 0.0}, use_c=True)
+    for t in base.tables:
+        t.fill(100.0)
+    for t in stage8.tables:
+        t.fill(800.0)
+    for t in stage16.tables:
+        t.fill(1600.0)
+
+    p_base = base.save(tmp_path / "base.npz")
+    p_s8 = stage8.save(tmp_path / "stage8.npz")
+    p_s16 = stage16.save(tmp_path / "stage16.npz")
+
+    mode, ev = ui_mod.resolve_ntuple_evaluator(
+        "ntuple",
+        p_base,
+        ntuple_stage_16k_path=p_s16,
+    )
+    assert mode == "ntuple" and ev is not None
+    b_4k = board_to_exponents_bitboard(np.array([[4096, 2, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64))
+    b_8k = board_to_exponents_bitboard(np.array([[8192, 2, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64))
+    b_16k = board_to_exponents_bitboard(np.array([[16384, 2, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.int64))
+    assert ev._resolve_active_evaluator(b_4k).tables[0][0] == pytest.approx(100.0)
+    assert ev._resolve_active_evaluator(b_8k).tables[0][0] == pytest.approx(100.0)
+    assert ev._resolve_active_evaluator(b_16k).tables[0][0] == pytest.approx(1600.0)
+
+    # Enabling >= 8192 stage routes >= 8192 to stage8 while keeping >= 16384 at stage16.
+    _, ev_both = ui_mod.resolve_ntuple_evaluator(
+        "ntuple",
+        p_base,
+        ntuple_stage_8k_path=p_s8,
+        ntuple_stage_16k_path=p_s16,
+    )
+    assert ev_both is not None
+    assert ev_both._resolve_active_evaluator(b_4k).tables[0][0] == pytest.approx(100.0)
+    assert ev_both._resolve_active_evaluator(b_8k).tables[0][0] == pytest.approx(800.0)
+    assert ev_both._resolve_active_evaluator(b_16k).tables[0][0] == pytest.approx(1600.0)
+
+    # Missing optional stage falls back gracefully to base evaluator.
+    _, ev_fb = ui_mod.resolve_ntuple_evaluator(
+        "ntuple",
+        p_base,
+        ntuple_stage_16k_path=tmp_path / "missing_stage.npz",
+    )
+    assert ev_fb is not None
+    assert ev_fb._resolve_active_evaluator(b_16k).tables[0][0] == pytest.approx(100.0)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["benchmark_ntuple.py", "--ntuple-stage-8k", str(p_s8), "--ntuple-stage-16k", str(p_s16)],
+    )
+    b_args = bench_mod.parse_args()
+    assert b_args.ntuple_stage_8k == p_s8
+    assert b_args.ntuple_stage_16k == p_s16
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["src.live_ui_agent", "--mode", "fast", "--ntuple-stage-8k", str(p_s8), "--ntuple-stage-16k", str(p_s16)],
+    )
+    u_args = ui_mod.parse_args()
+    assert u_args.ntuple_stage_8k == p_s8
+    assert u_args.ntuple_stage_16k == p_s16

@@ -42,6 +42,8 @@ def summarize_benchmark_results(
     adaptive_depth: bool,
     seed: int | None,
     prob_cutoff: float = 0.0,
+    ntuple_stage_8k: Path | None = None,
+    ntuple_stage_16k: Path | None = None,
 ) -> dict[str, Any]:
     """Compute aggregate score, throughput, and tile reach-rate metrics."""
     if not results:
@@ -83,10 +85,16 @@ def summarize_benchmark_results(
         flags.append("--adaptive-depth")
     if float(prob_cutoff) > 0.0:
         flags.append(f"--prob-cutoff {float(prob_cutoff)}")
+    if ntuple_stage_8k is not None:
+        flags.append(f"--ntuple-stage-8k {ntuple_stage_8k}")
+    if ntuple_stage_16k is not None:
+        flags.append(f"--ntuple-stage-16k {ntuple_stage_16k}")
 
     return {
         "updated_at": datetime.now().isoformat(timespec="seconds"),
         "weights": str(weights_path),
+        "stage_8k": str(ntuple_stage_8k) if ntuple_stage_8k is not None else None,
+        "stage_16k": str(ntuple_stage_16k) if ntuple_stage_16k is not None else None,
         "c_backend": bool(has_c_backend()),
         "lookahead_depth": int(lookahead_depth),
         "ntuple_endgame_16384": bool(ntuple_endgame_16384),
@@ -145,12 +153,21 @@ def _run_games_with_8k4k_capture(
     ntuple_endgame_16384: bool,
     adaptive_depth: bool,
     prob_cutoff: float = 0.0,
+    ntuple_stage_8k: Path | None = None,
+    ntuple_stage_16k: Path | None = None,
     seed: int | None,
     max_steps: int | None,
     max_saved_states: int,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
     """Run N local games while capturing deduplicated 8192+4096 uint64 bitboards."""
-    active_eval, active_ntuple = resolve_ntuple_evaluator("ntuple", ntuple_weights)
+    stage_kw: dict[str, Any] = {}
+    if ntuple_stage_8k is not None:
+        stage_kw["ntuple_stage_8k_path"] = ntuple_stage_8k
+    if ntuple_stage_16k is not None:
+        stage_kw["ntuple_stage_16k_path"] = ntuple_stage_16k
+    active_eval, active_ntuple = resolve_ntuple_evaluator(
+        "ntuple", ntuple_weights, **stage_kw
+    )
     env = Env2048(seed=seed)
     results: list[dict[str, Any]] = []
     captured: dict[int, None] = {}
@@ -223,6 +240,8 @@ def run_benchmark(
     ntuple_endgame_16384: bool = True,
     adaptive_depth: bool = True,
     prob_cutoff: float = 0.0,
+    ntuple_stage_8k: Path | None = None,
+    ntuple_stage_16k: Path | None = None,
     output_path: Path = DEFAULT_SUMMARY_PATH,
     max_steps: int | None = None,
     save_8k_4k_states: Path | None = None,
@@ -251,13 +270,21 @@ def run_benchmark(
             ntuple_endgame_16384=ntuple_endgame_16384,
             adaptive_depth=adaptive_depth,
             prob_cutoff=float(prob_cutoff),
+            ntuple_stage_8k=ntuple_stage_8k,
+            ntuple_stage_16k=ntuple_stage_16k,
             seed=seed,
             max_steps=max_steps,
             max_saved_states=int(max_saved_states),
         )
     else:
         with tempfile.TemporaryDirectory(prefix="2048_bench_") as tmp_dir:
-            extra_kw = {"prob_cutoff": float(prob_cutoff)} if float(prob_cutoff) > 0.0 else {}
+            extra_kw: dict[str, Any] = {}
+            if float(prob_cutoff) > 0.0:
+                extra_kw["prob_cutoff"] = float(prob_cutoff)
+            if ntuple_stage_8k is not None:
+                extra_kw["ntuple_stage_8k_path"] = ntuple_stage_8k
+            if ntuple_stage_16k is not None:
+                extra_kw["ntuple_stage_16k_path"] = ntuple_stage_16k
             results = run_fast_local_games(
                 games=games,
                 lookahead_depth=lookahead_depth,
@@ -281,6 +308,8 @@ def run_benchmark(
         adaptive_depth=adaptive_depth,
         seed=seed,
         prob_cutoff=float(prob_cutoff),
+        ntuple_stage_8k=ntuple_stage_8k,
+        ntuple_stage_16k=ntuple_stage_16k,
     )
     if save_8k_4k_states is not None and captured_states is not None:
         save_8k_4k_states.parent.mkdir(parents=True, exist_ok=True)
@@ -332,6 +361,18 @@ def parse_args() -> argparse.Namespace:
         help="Cumulative branch spawn probability cutoff in Expectimax chance nodes (0.0 disables override).",
     )
     parser.add_argument(
+        "--ntuple-stage-8k",
+        type=Path,
+        default=None,
+        help="Optional N-tuple checkpoint (.npz) used for boards with max_tile >= 8192.",
+    )
+    parser.add_argument(
+        "--ntuple-stage-16k",
+        type=Path,
+        default=None,
+        help="Optional N-tuple checkpoint (.npz) used for boards with max_tile >= 16384.",
+    )
+    parser.add_argument(
         "--output",
         "--summary-path",
         dest="output_path",
@@ -364,6 +405,8 @@ if __name__ == "__main__":
         ntuple_endgame_16384=args.ntuple_endgame_16384,
         adaptive_depth=args.adaptive_depth,
         prob_cutoff=args.prob_cutoff,
+        ntuple_stage_8k=args.ntuple_stage_8k,
+        ntuple_stage_16k=args.ntuple_stage_16k,
         output_path=args.output_path,
         max_steps=args.max_steps,
         save_8k_4k_states=args.save_8k_4k_states,

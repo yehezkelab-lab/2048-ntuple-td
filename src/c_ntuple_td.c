@@ -1216,7 +1216,7 @@ static inline int resolve_effective_depth_and_boost(
     /* When prob_cutoff pruning is enabled, allow deeper 16384+ endgame search without midgame slowdown. */
     if (prob_cutoff > 0.0 && endgame_16384 != 0 && depth >= 4 && root_max_exp >= 14 && root_empty <= 4) {
         boost_16384_active = 1;
-        if (root_empty <= 2 && depth >= 6 && max_cap >= 8) {
+        if (root_empty <= 2 && depth >= 5 && max_cap >= 8) {
             if (clamped_depth < 8) {
                 clamped_depth = 8;
             }

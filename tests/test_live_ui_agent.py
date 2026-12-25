@@ -1545,6 +1545,22 @@ def test_clean_board_only_screenshot_renders_without_overlays(tmp_path: Path) ->
         # Clean square 4x4 board container (no extra tall header or browser chrome).
         assert im.width == im.height >= 400
 
+    from src.live_ui_agent import _save_board_png_to_dirs
+
+    bests_dir = tmp_path / "bests_hi"
+    shots_dir = tmp_path / "shots_hi"
+    saved_primary = _save_board_png_to_dirs(
+        board,
+        prefix="board_record_366280_max_16384",
+        score=366280,
+        best_score=366280,
+        bests_dir=bests_dir,
+        screenshots_dir=shots_dir,
+    )
+    assert saved_primary.exists() and saved_primary.parent == shots_dir
+    mirrored = list((bests_dir / "screenshots").glob("board_record_366280_max_16384_*.png"))
+    assert len(mirrored) == 1 and mirrored[0].stat().st_size == saved_primary.stat().st_size
+
 
 def test_live_browser_game_html_matches_original_score_best_and_intro() -> None:
     game_html = Path(__file__).resolve().parent.parent / "app" / "static" / "game.html"

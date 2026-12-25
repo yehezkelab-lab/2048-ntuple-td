@@ -443,11 +443,7 @@ class NTupleTDEvaluator:
 
         self._stages: list[tuple[int, NTupleTDEvaluator]] = []
         if stage_evaluators is not None:
-            for min_tile, stage_ev in stage_evaluators:
-                tile_val = int(min_tile)
-                if tile_val > 0:
-                    self._stages.append((min(15, tile_val.bit_length() - 1), stage_ev))
-            self._stages.sort(key=lambda item: item[0], reverse=True)
+            self.attach_stages(stage_evaluators)
         elif endgame_evaluator is not None:
             eff_endgame_tile = endgame_min_tile
             if eff_endgame_tile is None and self.metadata.get("endgame_min_tile") is not None:
@@ -457,12 +453,25 @@ class NTupleTDEvaluator:
                 if eff_endgame_tile is not None and int(eff_endgame_tile) > 0
                 else 13
             )
-            self._stages.append((min_exp, endgame_evaluator))
+            self.attach_stages([(1 << min_exp, endgame_evaluator)])
+        else:
+            self._endgame_evaluator = None
+            self._endgame_min_exp = 0
+            self._init_c_stages()
 
-        self._endgame_evaluator: NTupleTDEvaluator | None = (
-            self._stages[0][1] if self._stages else None
-        )
-        self._endgame_min_exp: int = self._stages[0][0] if self._stages else 0
+    def attach_stages(
+        self, stage_evaluators: Sequence[tuple[int, "NTupleTDEvaluator"]]
+    ) -> None:
+        """Configure descending tile-threshold stage evaluators and refresh C stage structs."""
+        stages: list[tuple[int, NTupleTDEvaluator]] = []
+        for min_tile, stage_ev in stage_evaluators:
+            tile_val = int(min_tile)
+            if tile_val > 0:
+                stages.append((min(15, tile_val.bit_length() - 1), stage_ev))
+        stages.sort(key=lambda item: item[0], reverse=True)
+        self._stages = stages
+        self._endgame_evaluator = stages[0][1] if stages else None
+        self._endgame_min_exp = stages[0][0] if stages else 0
         self._init_c_stages()
 
     @property
