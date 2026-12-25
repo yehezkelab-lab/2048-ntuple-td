@@ -34,12 +34,15 @@ Conditional `16384` conversion (`conv_8k_to_16k = count_16384 / count_8192`) sep
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `2m5` Baseline | `seed=100`, `20g`, `d=4` | `143,491.8` | `167,330.0` | `15/20` (`75.0%`) | `0/20` (`0.0%`) | `0/15` (`0.00%`) | `65.36 moves/s` |
 | `staged_replay` (experimental, 29k buffer, Py root) | `seed=100`, `20g`, `d=4` | `131,974.0` | `131,746.0` | `15/20` (`75.0%`) | `1/20` (`5.0%`) | `1/15` (`6.67%`) | `77.52 moves/s` |
-| `staged_r48k` (experimental, 48k buffer, C leaf) | `seed=100`, `20g`, `d=4` | **`146,834.4`** | `147,090.0` | `15/20` (`75.0%`) | **`2/20`** (`10.0%`) | **`2/15` (`13.33%`)** | `77.31 moves/s` |
+| `staged_r48k` (experimental, 48k buffer, C leaf) | `seed=100`, `20g`, `d=4` | `146,834.4` | `147,090.0` | `15/20` (`75.0%`) | `2/20` (`10.0%`) | `2/15` (`13.33%`) | `77.31 moves/s` |
+| `ntuple_v2_ckpt_3m_2m_staged` (`6tuple_v2_backoff`, `seed=100`-only experiment) | `seed=100`, `20g`, `d=4` | `182,957.6` | `168,528.0` | **`19/20`** (`95.0%`) | `5/20` (`25.0%`) | `5/19` (`26.32%`) | `50.89 moves/s` |
+| **`ntuple_v2_ckpt_2m`** (**top candidate**, `6tuple_v2_backoff`) | `seed=100`, `20g`, `d=4` | **`189,234.0`** | **`175,284.0`** | `16/20` (`80.0%`) | **`7/20`** (`35.0%`) | **`7/16` (`43.75%`)** | `48.40 moves/s` |
 | `2m5` Baseline | `seed=200`, `50g`, `d=4` | `142,230.3` | `157,052.0` | `38/50` (`76.0%`) | `2/50` (`4.0%`) | `2/38` (`5.26%`) | `62.68 moves/s` |
-| `2m5` Baseline (pre-PR1 C) | `seed=200`, `50g`, `d=5` | **`144,801.7`** | **`166,230.0`** | `38/50` (`76.0%`) | `2/50` (`4.0%`) | `2/38` (`5.26%`) | `31.82 moves/s` |
-| `staged_r48k` (experimental, 48k buffer, C leaf) | `seed=200`, `50g`, `d=5` | `141,545.4` | `153,554.0` | `38/50` (`76.0%`) | **`3/50`** (`6.0%`) | **`3/38` (`7.89%`)** | **`40.12 moves/s`** |
+| `2m5` Baseline (pre-PR1 C) | `seed=200`, `50g`, `d=5` | `144,801.7` | `166,230.0` | `38/50` (`76.0%`) | `2/50` (`4.0%`) | `2/38` (`5.26%`) | `31.82 moves/s` |
+| `staged_r48k` (experimental, 48k buffer, C leaf) | `seed=200`, `50g`, `d=5` | `141,545.4` | `153,554.0` | `38/50` (`76.0%`) | `3/50` (`6.0%`) | `3/38` (`7.89%`) | **`40.12 moves/s`** |
+| **`ntuple_v2_ckpt_2m`** (**top candidate**, `6tuple_v2_backoff`) | `seed=200`, `50g`, `d=5` | **`178,514.0`** | **`173,232.0`** | **`46/50` (`92.0%`)** | **`10/50` (`20.0%`)** | **`10/46` (`21.74%`)** | `28.48 moves/s` |
 
-> **Notes:** All runs use `--ntuple-endgame-16384 --adaptive-depth`. The throughput gain from `31.82` to `40.12 moves/s` (`+26.1%`) largely reflects inheriting `perf/c-expectimax-tt-ordering` (`2708056`: quantized-`cprob` TT caching, `p4` pruning skip, and 1-ply move ordering), whereas the multi-stage C leaf router (`f3778bc`) itself adds `<1%` overhead (`+0.54%` at `empty=2`, `+0.92%` at `empty=3`). Because `2m5` maintains higher average/median score out-of-sample on `seed=200`, `2m5` remains the default baseline while `staged_r48k` is kept as an experimental candidate.
+> **Notes:** All runs use `--ntuple-endgame-16384 --adaptive-depth`. `ntuple_v2_ckpt_2m` (`6tuple_v2_backoff`: 6×4-tuple + 6×6-tuple, `385.5 MB` RAM) is the top experimental candidate, reaching `178,514.0` avg (`50/50 >= 4096`, `36/46 = 78.3%` `8192+4096`, `10/50 >= 16384`, `max: 336,860`) out-of-sample on `seed=200` (`depth=5`), while `ntuple_v2_ckpt_3m_2m_staged` was evaluated on `seed=100` only (`max: 337,064`). The `31.82 -> 40.12 moves/s` gain on `6tuple_backoff` (`staged_r48k`) largely reflects inheriting `perf/c-expectimax-tt-ordering` (`2708056`), while `f3778bc` staged C routing adds `<1%` overhead (`+0.54%` at `empty=2`, `+0.92%` at `empty=3`). `2m5` remains the protected `v1.0.0` default baseline.
 
 Reproduce cleanly anytime:
 ```powershell
@@ -123,8 +126,8 @@ python -m src.live_ui_agent --mode fast --games 50 --seed 450 --evaluator ntuple
 ## Key Features
 
 - **Authentic 2048 Engine & Masking**: Single-merge-per-move semantics, `2` (90%) / `4` (10%) spawning only when the board changes, and valid-action masking across training and live play.
-- **6-Tuple Backoff N-Tuple TD (`src/c_ntuple_td.c`, `src/ntuple_td.py`)**: Combines 4×4-tuple coarse tables with 4×6-tuple fine residual tables under exact 8-fold dihedral symmetry so rare high-tile states (`4096+`, `8192+`, `16384+`) fall back cleanly instead of collapsing to zero.
-- **Native C Expectimax + Adaptive Endgame**: Transposition-table cached afterstate Expectimax (`depth=4`, adaptive `depth=5`/`6` on tight boards via `--adaptive-depth` / `--ntuple-endgame-16384`).
+- **6-Tuple Backoff N-Tuple TD (`src/c_ntuple_td.c`, `src/ntuple_td.py`)**: Combines coarse 4-tuple and fine 6-tuple residual tables (`6tuple_backoff`: 4×4 + 4×6, `257 MB`; `6tuple_v2_backoff`: 6×4 + 6×6, `385.5 MB`) under exact 8-fold dihedral symmetry, plus optional C multi-stage leaf routing (`NTupleStageC`) and C mixed-replay training (`train_ntuple_batch_replay_c`).
+- **Native C Expectimax + Adaptive Endgame**: Transposition-table cached afterstate Expectimax (`depth=4`, adaptive `depth=5`/`6` on tight boards via `--adaptive-depth` / `--ntuple-endgame-16384`, with optional `empty<=2` budgeted iterative deepening).
 - **1:1 Showcase & Milestone Snapshots (`src/live_ui_agent.py`)**: Persists `board` inside `bests/best_score.json` on new records, captures first-time `32768`/`65536`/`131072` milestones under `bests/milestones/`, and re-renders `screenshots/github_best_showcase.png` via headless Playwright on `vendor/2048_original/`.
 
 ## Exact PowerShell Commands
