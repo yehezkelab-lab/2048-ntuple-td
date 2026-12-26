@@ -821,8 +821,9 @@ def _save_board_png_to_dirs(
     best_score: int,
     bests_dir: Path,
     screenshots_dir: Path,
+    mirror_to_bests: bool = True,
 ) -> Path:
-    """Save a lossless 2x original-CSS board-only PNG to screenshots_dir and <bests_dir>/screenshots/."""
+    """Save a lossless 2x original-CSS board-only PNG to screenshots_dir (and <bests-dir>/screenshots/ when enabled)."""
     primary = _format_board_screenshot_path(prefix=prefix, screenshots_dir=screenshots_dir)
     render_original_board_only_png(
         board,
@@ -830,7 +831,8 @@ def _save_board_png_to_dirs(
         best_score=max(int(score), int(best_score)),
         output_path=primary,
     )
-    _mirror_png_to_bests_screenshots(primary, bests_dir=bests_dir)
+    if mirror_to_bests:
+        _mirror_png_to_bests_screenshots(primary, bests_dir=bests_dir)
     return primary
 
 
@@ -1289,6 +1291,7 @@ class LiveTk2048App:
                         best_score=int(self.engine.score),
                         bests_dir=self.bests_dir,
                         screenshots_dir=self.screenshots_dir,
+                        mirror_to_bests=int(target_t) >= MILESTONE_TILES[0],
                     )
         else:
             self.noop_attempts += 1
@@ -2048,7 +2051,7 @@ def run_browser_ui_agent(
                                 tile_value=max_tile,
                                 screenshots_dir=eff_screenshots_dir,
                             )
-                            if board_screenshot_path is not None:
+                            if board_screenshot_path is not None and max_tile >= MILESTONE_TILES[0]:
                                 _mirror_png_to_bests_screenshots(
                                     board_screenshot_path, bests_dir=bests_dir
                                 )
@@ -2071,7 +2074,7 @@ def run_browser_ui_agent(
                                     tile_value=max_tile,
                                     screenshots_dir=eff_screenshots_dir,
                                 )
-                                if hi_shot is not None:
+                                if hi_shot is not None and hi_tile >= MILESTONE_TILES[0]:
                                     _mirror_png_to_bests_screenshots(hi_shot, bests_dir=bests_dir)
                                 seen_milestones.add(hi_tile)
 
@@ -2260,6 +2263,7 @@ def run_fast_local_games(
                             best_score=int(env.score),
                             bests_dir=bests_dir,
                             screenshots_dir=eff_screenshots_dir,
+                            mirror_to_bests=int(target_t) >= MILESTONE_TILES[0],
                         )
 
         elapsed = max(1e-6, time.perf_counter() - start_time)

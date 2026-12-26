@@ -16,7 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.env_2048 import Env2048
-from src.live_ui_agent import choose_adaptive_depth
+from src.live_ui_agent import choose_adaptive_depth, resolve_ntuple_evaluator
 from src.ntuple_td import (
     DEFAULT_NTUPLE_WEIGHTS_PATH,
     NTupleTDEvaluator,
@@ -27,7 +27,9 @@ DEFAULT_COLLECTOR_WEIGHTS = PROJECT_ROOT / "models" / "ntuple_td_6t_backoff_g1_2
 DEFAULT_OUTPUT_PATH = PROJECT_ROOT / "models" / "endgame_8k_states.npy"
 
 
-def _collect_seed_worker(args_tuple: tuple[str, int, int, int, int, int, int, float]) -> dict[str, Any]:
+def _collect_seed_worker(
+    args_tuple: tuple[str, int, int, int, int, int, int, float, str | None, str | None]
+) -> dict[str, Any]:
     """Run one seeded game and collect uint64 bitboards meeting tile thresholds."""
     (
         weights_str,
@@ -38,8 +40,16 @@ def _collect_seed_worker(args_tuple: tuple[str, int, int, int, int, int, int, fl
         min_tile,
         sample_interval_16k,
         prob_cutoff,
+        stage_8k_str,
+        stage_16k_str,
     ) = args_tuple
-    ev = NTupleTDEvaluator.load(Path(weights_str))
+    _, ev = resolve_ntuple_evaluator(
+        "ntuple",
+        Path(weights_str),
+        ntuple_stage_8k_path=Path(stage_8k_str) if stage_8k_str else None,
+        ntuple_stage_16k_path=Path(stage_16k_str) if stage_16k_str else None,
+    )
+    assert ev is not None
     env = Env2048(seed=game_seed)
     board = env.reset(seed=game_seed)
 
@@ -119,6 +129,8 @@ def collect_endgame_states(
     min_tile: int = 8192,
     sample_interval_16k: int = 2,
     prob_cutoff: float = 0.0,
+    ntuple_stage_8k: Path | None = None,
+    ntuple_stage_16k: Path | None = None,
     merge_from: list[Path] | None = None,
     workers: int = 6,
     output_path: Path = DEFAULT_OUTPUT_PATH,
@@ -138,6 +150,8 @@ def collect_endgame_states(
             int(min_tile),
             int(sample_interval_16k),
             float(prob_cutoff),
+            str(ntuple_stage_8k) if ntuple_stage_8k is not None else None,
+            str(ntuple_stage_16k) if ntuple_stage_16k is not None else None,
         )
         for i in range(games)
     ]
@@ -210,6 +224,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-empty", type=int, default=1)
     parser.add_argument("--min-tile", type=int, default=8192)
     parser.add_argument("--prob-cutoff", type=float, default=0.0)
+    parser.add_argument("--ntuple-stage-8k", type=Path, default=None)
+    parser.add_argument("--ntuple-stage-16k", type=Path, default=None)
     parser.add_argument("--merge-from", type=Path, nargs="*", default=None)
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
@@ -228,6 +244,8 @@ if __name__ == "__main__":
         min_tile=args.min_tile,
         sample_interval_16k=args.sample_interval_16k,
         prob_cutoff=args.prob_cutoff,
+        ntuple_stage_8k=args.ntuple_stage_8k,
+        ntuple_stage_16k=args.ntuple_stage_16k,
         merge_from=args.merge_from,
         workers=args.workers,
         output_path=args.output,

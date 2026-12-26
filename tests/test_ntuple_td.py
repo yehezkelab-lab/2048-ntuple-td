@@ -1816,3 +1816,40 @@ def test_cli_staged_routing_and_missing_stage_fallback(monkeypatch, tmp_path: Pa
     u_args = ui_mod.parse_args()
     assert u_args.ntuple_stage_8k == p_s8
     assert u_args.ntuple_stage_16k == p_s16
+
+
+def test_benchmark_incremental_jsonl_and_resume(tmp_path: Path) -> None:
+    """benchmark_ntuple flushes per-game .games.jsonl rows and supports --resume."""
+    from scripts.benchmark_ntuple import run_benchmark
+
+    weights_path = tmp_path / "inc_ntuple.npz"
+    NTupleTDEvaluator().save(weights_path)
+    out_json = tmp_path / "inc_bench.json"
+
+    first = run_benchmark(
+        games=2,
+        seed=15,
+        ntuple_weights=weights_path,
+        lookahead_depth=1,
+        output_path=out_json,
+        max_steps=3,
+    )
+    jsonl_path = out_json.with_suffix(".games.jsonl")
+    assert jsonl_path.exists()
+    rows = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["game"] for r in rows] == [1, 2]
+    assert first["games"] == 2
+
+    resumed = run_benchmark(
+        games=3,
+        seed=15,
+        ntuple_weights=weights_path,
+        lookahead_depth=1,
+        output_path=out_json,
+        max_steps=3,
+        resume=True,
+    )
+    assert resumed["games"] == 3
+    rows2 = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["game"] for r in rows2] == [1, 2, 3]
+    assert rows2[:2] == rows

@@ -231,6 +231,48 @@ def _run_games_with_8k4k_capture(
     return results, np.array(list(captured.keys()), dtype=np.uint64)
 
 
+def _write_incremental_outputs(
+    results: list[dict[str, Any]],
+    *,
+    output_path: Path,
+    games_log_path: Path,
+    wall_elapsed_s: float,
+    weights_path: Path,
+    lookahead_depth: int,
+    ntuple_endgame_16384: bool,
+    adaptive_depth: bool,
+    seed: int | None,
+    prob_cutoff: float,
+    ntuple_stage_8k: Path | None,
+    ntuple_stage_16k: Path | None,
+    latest_game: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Flush latest game row to .games.jsonl and update running summary JSON atomically."""
+    if latest_game is not None:
+        games_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with games_log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(latest_game) + "\n")
+            fh.flush()
+
+    summary = summarize_benchmark_results(
+        results,
+        wall_elapsed_s=wall_elapsed_s,
+        weights_path=weights_path,
+        lookahead_depth=lookahead_depth,
+        ntuple_endgame_16384=ntuple_endgame_16384,
+        adaptive_depth=adaptive_depth,
+        seed=seed,
+        prob_cutoff=float(prob_cutoff),
+        ntuple_stage_8k=ntuple_stage_8k,
+        ntuple_stage_16k=ntuple_stage_16k,
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = output_path.with_suffix(".json.tmp")
+    tmp_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    tmp_out.replace(output_path)
+    return summary
+
+
 def run_benchmark(
     *,
     games: int = 50,
@@ -246,22 +288,30 @@ def run_benchmark(
     max_steps: int | None = None,
     save_8k_4k_states: Path | None = None,
     max_saved_states: int = 50_000,
+    max_minutes: float | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
-    """Run N fast local games, summarize reach rates, and save JSON summary."""
+    """Run N fast local games with per-game JSON flushing and save JSON summary."""
     if games <= 0:
         raise ValueError("--games must be positive for benchmarking.")
     if float(prob_cutoff) < 0.0:
         raise ValueError("--prob-cutoff must be >= 0.0.")
     if max_saved_states <= 0:
         raise ValueError("--max-saved-states must be positive.")
+    if max_minutes is not None and float(max_minutes) <= 0.0:
+        raise ValueError("--max-minutes must be positive when set.")
     if not ntuple_weights.exists():
         raise FileNotFoundError(
             f"N-tuple weights file not found: {ntuple_weights}. "
             "Run .\\scripts\\setup_weights.ps1 first."
         )
 
+    games_log_path = output_path.with_suffix(".games.jsonl")
     t0 = time.perf_counter()
+    deadline = None if max_minutes is None else (t0 + float(max_minutes) * 60.0)
     captured_states: np.ndarray | None = None
+    summary: dict[str, Any] | None = None
+
     if save_8k_4k_states is not None:
         results, captured_states = _run_games_with_8k4k_capture(
             games=games,
@@ -276,52 +326,114 @@ def run_benchmark(
             max_steps=max_steps,
             max_saved_states=int(max_saved_states),
         )
+        wall_elapsed_s = time.perf_counter() - t0
+        summary = summarize_benchmark_results(
+            results,
+            wall_elapsed_s=wall_elapsed_s,
+            weights_path=ntuple_weights,
+            lookahead_depth=lookahead_depth,
+            ntuple_endgame_16384=ntuple_endgame_16384,
+            adaptive_depth=adaptive_depth,
+            seed=seed,
+            prob_cutoff=float(prob_cutoff),
+            ntuple_stage_8k=ntuple_stage_8k,
+            ntuple_stage_16k=ntuple_stage_16k,
+        )
+        if captured_states is not None:
+            save_8k_4k_states.parent.mkdir(parents=True, exist_ok=True)
+            np.save(save_8k_4k_states, captured_states)
+            summary["saved_8k_4k_states"] = {
+                "path": str(save_8k_4k_states),
+                "count": int(captured_states.size),
+                "cap": int(max_saved_states),
+            }
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     else:
+        results: list[dict[str, Any]] = []
+        prior_elapsed = 0.0
+        if resume and games_log_path.exists():
+            for line in games_log_path.read_text(encoding="utf-8").splitlines():
+                line_s = line.strip()
+                if line_s:
+                    row = json.loads(line_s)
+                    results.append(row)
+                    prior_elapsed += float(row.get("elapsed", 0.0))
+        elif games_log_path.exists():
+            games_log_path.unlink()
+
+        stage_kw: dict[str, Any] = {}
+        if ntuple_stage_8k is not None:
+            stage_kw["ntuple_stage_8k_path"] = ntuple_stage_8k
+        if ntuple_stage_16k is not None:
+            stage_kw["ntuple_stage_16k_path"] = ntuple_stage_16k
+        _, preloaded_ntuple = resolve_ntuple_evaluator(
+            "ntuple", ntuple_weights, **stage_kw
+        )
+
+        extra_kw: dict[str, Any] = {}
+        if float(prob_cutoff) > 0.0:
+            extra_kw["prob_cutoff"] = float(prob_cutoff)
+
         with tempfile.TemporaryDirectory(prefix="2048_bench_") as tmp_dir:
-            extra_kw: dict[str, Any] = {}
-            if float(prob_cutoff) > 0.0:
-                extra_kw["prob_cutoff"] = float(prob_cutoff)
-            if ntuple_stage_8k is not None:
-                extra_kw["ntuple_stage_8k_path"] = ntuple_stage_8k
-            if ntuple_stage_16k is not None:
-                extra_kw["ntuple_stage_16k_path"] = ntuple_stage_16k
-            results = run_fast_local_games(
-                games=games,
+            for idx in range(len(results), games):
+                if deadline is not None and idx > len(results) and time.perf_counter() >= deadline:
+                    print(
+                        f"Reached --max-minutes={max_minutes}; stopping cleanly after {len(results)}/{games} games.",
+                        flush=True,
+                    )
+                    break
+                game_seed = None if seed is None else int(seed) + idx
+                one = run_fast_local_games(
+                    games=1,
+                    lookahead_depth=lookahead_depth,
+                    evaluator="ntuple",
+                    ntuple_weights_path=ntuple_weights,
+                    ntuple_evaluator=preloaded_ntuple,
+                    ntuple_endgame_16384=ntuple_endgame_16384,
+                    adaptive_depth=adaptive_depth,
+                    seed=game_seed,
+                    max_steps=max_steps,
+                    bests_dir=Path(tmp_dir),
+                    **extra_kw,
+                )
+                row = dict(one[0])
+                row["game"] = idx + 1
+                results.append(row)
+                summary = _write_incremental_outputs(
+                    results,
+                    output_path=output_path,
+                    games_log_path=games_log_path,
+                    wall_elapsed_s=prior_elapsed + (time.perf_counter() - t0),
+                    weights_path=ntuple_weights,
+                    lookahead_depth=lookahead_depth,
+                    ntuple_endgame_16384=ntuple_endgame_16384,
+                    adaptive_depth=adaptive_depth,
+                    seed=seed,
+                    prob_cutoff=float(prob_cutoff),
+                    ntuple_stage_8k=ntuple_stage_8k,
+                    ntuple_stage_16k=ntuple_stage_16k,
+                    latest_game=row,
+                )
+        if summary is None and results:
+            summary = _write_incremental_outputs(
+                results,
+                output_path=output_path,
+                games_log_path=games_log_path,
+                wall_elapsed_s=prior_elapsed + (time.perf_counter() - t0),
+                weights_path=ntuple_weights,
                 lookahead_depth=lookahead_depth,
-                evaluator="ntuple",
-                ntuple_weights_path=ntuple_weights,
                 ntuple_endgame_16384=ntuple_endgame_16384,
                 adaptive_depth=adaptive_depth,
                 seed=seed,
-                max_steps=max_steps,
-                bests_dir=Path(tmp_dir),
-                **extra_kw,
+                prob_cutoff=float(prob_cutoff),
+                ntuple_stage_8k=ntuple_stage_8k,
+                ntuple_stage_16k=ntuple_stage_16k,
             )
-    wall_elapsed_s = time.perf_counter() - t0
 
-    summary = summarize_benchmark_results(
-        results,
-        wall_elapsed_s=wall_elapsed_s,
-        weights_path=ntuple_weights,
-        lookahead_depth=lookahead_depth,
-        ntuple_endgame_16384=ntuple_endgame_16384,
-        adaptive_depth=adaptive_depth,
-        seed=seed,
-        prob_cutoff=float(prob_cutoff),
-        ntuple_stage_8k=ntuple_stage_8k,
-        ntuple_stage_16k=ntuple_stage_16k,
-    )
-    if save_8k_4k_states is not None and captured_states is not None:
-        save_8k_4k_states.parent.mkdir(parents=True, exist_ok=True)
-        np.save(save_8k_4k_states, captured_states)
-        summary["saved_8k_4k_states"] = {
-            "path": str(save_8k_4k_states),
-            "count": int(captured_states.size),
-            "cap": int(max_saved_states),
-        }
+    if summary is None:
+        raise RuntimeError("No games completed during benchmark run.")
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print_benchmark_summary(summary)
     if save_8k_4k_states is not None and captured_states is not None:
         print(
@@ -380,6 +492,8 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_SUMMARY_PATH,
     )
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--max-minutes", type=float, default=None)
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument(
         "--save-8k-4k-states",
         type=Path,
@@ -411,4 +525,6 @@ if __name__ == "__main__":
         max_steps=args.max_steps,
         save_8k_4k_states=args.save_8k_4k_states,
         max_saved_states=args.max_saved_states,
+        max_minutes=args.max_minutes,
+        resume=args.resume,
     )

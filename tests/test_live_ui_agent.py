@@ -1561,6 +1561,18 @@ def test_clean_board_only_screenshot_renders_without_overlays(tmp_path: Path) ->
     mirrored = list((bests_dir / "screenshots").glob("board_record_366280_max_16384_*.png"))
     assert len(mirrored) == 1 and mirrored[0].stat().st_size == saved_primary.stat().st_size
 
+    # Sub-32768 milestones do not mirror into <bests-dir>/screenshots/.
+    _save_board_png_to_dirs(
+        board,
+        prefix="board_16384",
+        score=290000,
+        best_score=366280,
+        bests_dir=bests_dir,
+        screenshots_dir=shots_dir,
+        mirror_to_bests=False,
+    )
+    assert list((bests_dir / "screenshots").glob("board_16384_*.png")) == []
+
 
 def test_live_browser_game_html_matches_original_score_best_and_intro() -> None:
     game_html = Path(__file__).resolve().parent.parent / "app" / "static" / "game.html"
